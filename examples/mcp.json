@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "openguard-solana": {
+      "command": "node",
+      "args": [
+        "dist/cli/main.js",
+        "mcp",
+        "--policy",
+        "examples/policy.devnet.json",
+        "--state",
+        ".openguard",
+        "--rpc",
+        "https://api.devnet.solana.com"
+      ]
+    }
+  }
+}

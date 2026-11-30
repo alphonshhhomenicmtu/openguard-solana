@@ -1,0 +1,80 @@
+// Tamper-evident audit log.
+//
+// Each entry commits to the previous entry's hash:
+//   hash = SHA-256( JCS({ seq, ts, prevHash, event }) )
+// Editing, deleting, or reordering any entry breaks every later link, and
+// verifyChain() reports the first bad sequence number.
+
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { createHash } from "node:crypto";
+import { canonicalize } from "./jcs.js";
+
+export const GENESIS_HASH = "0".repeat(64);
+
+export interface AuditEntry {
+  seq: number;
+  ts: number;
+  prevHash: string;
+  event: Record<string, unknown>;
+  hash: string;
+}
+
+export function hashEntry(e: Omit<AuditEntry, "hash">): string {
+  return createHash("sha256")
+    .update(canonicalize({ seq: e.seq, ts: e.ts, prevHash: e.prevHash, event: e.event }))
+    .digest("hex");
+}
+
+export type ChainCheck = { ok: true; length: number; head: string } | { ok: false; brokenAt: number; reason: string };
+
+export function verifyChain(entries: readonly AuditEntry[]): ChainCheck {
+  let prev = GENESIS_HASH;
+  for (const [i, e] of entries.entries()) {
+    if (e.seq !== i) return { ok: false, brokenAt: i, reason: `expected seq ${i}, found ${e.seq}` };
+    if (e.prevHash !== prev) return { ok: false, brokenAt: i, reason: "prevHash does not match previous entry" };
+    if (hashEntry(e) !== e.hash) return { ok: false, brokenAt: i, reason: "entry hash does not match contents" };
+    prev = e.hash;
+  }
+  return { ok: true, length: entries.length, head: prev };
+}
+
+export class AuditLog {
+  private readonly entries: AuditEntry[] = [];
+
+  /** @param file optional JSONL path; existing entries are loaded and verified. */
+  constructor(private readonly file?: string) {
+    if (file) mkdirSync(dirname(file), { recursive: true });
+    if (file && existsSync(file)) {
+      const lines = readFileSync(file, "utf8").split("\n").filter((l) => l.trim() !== "");
+      for (const line of lines) this.entries.push(JSON.parse(line) as AuditEntry);
+      const check = verifyChain(this.entries);
+      if (!check.ok) throw new Error(`audit log ${file} is corrupt at seq ${check.brokenAt}: ${check.reason}`);
+    }
+  }
+
+  append(event: Record<string, unknown>, ts: number = Date.now()): AuditEntry {
+    const last = this.entries.at(-1);
+    const base = { seq: this.entries.length, ts, prevHash: last ? last.hash : GENESIS_HASH, event };
+    const entry: AuditEntry = { ...base, hash: hashEntry(base) };
+    if (this.file) appendFileSync(this.file, JSON.stringify(entry) + "\n");
+    this.entries.push(entry);
+    return entry;
+  }
+
+  all(): readonly AuditEntry[] {
+    return this.entries;
+  }
+
+  get(seq: number): AuditEntry | undefined {
+    return this.entries[seq];
+  }
+
+  head(): string {
+    return this.entries.at(-1)?.hash ?? GENESIS_HASH;
+  }
+
+  verify(): ChainCheck {
+    return verifyChain(this.entries);
+  }
+}

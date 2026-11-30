@@ -1,0 +1,134 @@
+# OpenGuard-Solana Specification (v0.1, Milestone-1 preview)
+
+This document describes what the SDK does, in the order it does it. If the code and this document disagree, that is a bug; please open an issue.
+
+## 1. Roles
+
+- **Agent runtime.** Builds transactions, usually driven by an LLM. Untrusted.
+- **Firewall.** This SDK. Decodes transactions and returns a verdict. Holds no keys.
+- **Signer.** A separate process or device that holds the agent key. It must sign only message bytes the firewall approved.
+- **Orchestrator.** Optional. A human or service that signs `OPENGUARD_SOL_INTENT_v1` statements.
+- **Operator.** A human who writes policy and decides on held transactions through the CLI.
+
+## 2. Verdicts
+
+| Verdict | Meaning | State change (non-dry-run) |
+| --- | --- | --- |
+| `AutoApprove` | Within policy. | Spend recorded, tx hash consumed, intent nonce consumed. |
+| `HoldForHuman` | Possibly fine, needs a person. | Hold created, tx hash consumed, intent nonce consumed, spend reserved against caps. |
+| `Reject` | Outside policy or not understood. | Attempt counted for the retry-storm guard. Nothing else. |
+
+Any exception inside `evaluate()` produces `Reject` with code `INTERNAL_ERROR`.
+
+## 3. Evaluation pipeline
+
+1. **Session.** A non-empty `sessionId` is required (`SESSION_REQUIRED`).
+2. **Decode.** Strict wire decode (section 4). Failure: `MALFORMED_TX`.
+3. **Resolve accounts.** Static keys, then every lookup's writable keys, then every lookup's read-only keys, in the runtime's order. Failure: `ALT_UNRESOLVED`.
+4. **Retry storm.** Attempts are counted per `sessionId` + (idempotency key or tx hash) inside `replayWindowMs`. Above `maxAttemptsPerWindow`: `RETRY_STORM`.
+5. **Replay.** A tx hash or idempotency key that was already approved or held: `REPLAY`.
+6. **Revocation.** Revoked session: `SESSION_REVOKED`.
+7. **Signer check.** `agentWallet` must be a required signer: `AGENT_NOT_SIGNER`.
+8. **Instruction analysis** (section 5).
+9. **Simulation** (section 7), if evidence is supplied and nothing was rejected yet.
+10. **Intent** (section 6), if supplied or required.
+11. **Recipient allowlist.** If configured and no valid intent is present, every outflow recipient must be listed. Otherwise `HOLD_RECIPIENT` or `UNKNOWN_RECIPIENT` depending on `unknownRecipient`.
+12. **Caps** (section 8).
+13. **Verdict.** Any reject reason wins. Otherwise any hold reason gives `HoldForHuman`. Otherwise `AutoApprove`.
+
+Steps 4 to 13 run synchronously after the only `await` (lookup resolution), so concurrent calls cannot interleave between the cap check and the ledger write.
+
+`txHash` is the lowercase hex SHA-256 of the serialized message bytes (what the signer signs), not of the full transaction.
+
+## 4. Wire format rules
+
+- Total size at most 1232 bytes.
+- compact-u16 values must be canonical and fit in 16 bits.
+- Signature count must be non-zero and equal `numRequiredSignatures`.
+- Only legacy and version 0 messages.
+- Header invariants: at least one signer; fee payer writable; read-only counts within bounds.
+- No duplicate static keys; no key loaded twice through lookup tables.
+- Program ID indexes must reference static keys and must not be the fee payer.
+- Every account index must be in range of static + loaded keys (max 256).
+- No trailing bytes.
+
+## 5. Instruction policy
+
+Core programs and the instructions they may carry:
+
+| Program | Allowed | Blocked (code) |
+| --- | --- | --- |
+| System | `Transfer`, `CreateAccount` (source must be the agent) | `Assign`, `AssignWithSeed` (`ASSIGN_OWNER`); everything else including `AdvanceNonceAccount` (`SYSTEM_INSTRUCTION_NOT_ALLOWED`) |
+| SPL Token / Token-2022 | `Transfer`, `TransferChecked`, `Revoke`, `SyncNative`; `Approve`/`ApproveChecked` only as below | `SetAuthority` (`SET_AUTHORITY`), `CloseAccount` (`CLOSE_ACCOUNT`), everything else (`TOKEN_INSTRUCTION_NOT_ALLOWED`) |
+| Associated Token | `Create`, `CreateIdempotent` (address must match derivation) | `RecoverNested` (`ATA_INSTRUCTION_NOT_ALLOWED`) |
+| Memo (v1, v2) | UTF-8, at most 566 bytes | invalid UTF-8 (`INVALID_MEMO`) |
+| Compute Budget | `SetComputeUnitLimit`, `SetComputeUnitPrice`, `RequestHeapFrame`, each at most once | others (`COMPUTE_BUDGET_NOT_ALLOWED`), duplicates (`DUPLICATE_COMPUTE_BUDGET`) |
+
+Every decoder requires the exact data length and account count for the layout. A mismatch is `MALFORMED_INSTRUCTION`.
+
+**Token transfers.** The authority must be `agentWallet` and the source must be the agent's associated token account for the mint and token program. For plain `Transfer` (no mint in the instruction) the mint is found by matching the source against the agent's ATA for each capped mint; no match is `UNRESOLVED_MINT`. Extra accounts (multisig signers or transfer-hook accounts) are rejected.
+
+**Approvals.** `amount == u64::MAX` is always `UNLIMITED_APPROVE`. The owner must be the agent, the delegate must be in `approvalDelegates`, the mint must be capped, and the amount must not exceed `perTx`. A valid approval is always `HOLD_APPROVE`.
+
+**Unknown programs.** A program outside the core set and `extraPrograms` is `UNKNOWN_PROGRAM`. A program in `extraPrograms` is "opaque": it is held (`HOLD_OPAQUE_PROGRAM`) unless simulation proves no capped asset leaves the agent; if simulation shows outflow, the outflow counts against caps and the transaction is still held.
+
+**Priority fee.** `ceil(price_micro_lamports * units / 1e6)`, where `units` is the explicit limit or 200,000 per non-budget instruction, capped at 1,400,000. Above `maxPriorityFeeLamports`: `PRIORITY_FEE_TOO_HIGH`.
+
+**Recipients.** For SOL the recipient is the `to` account. For SPL the recipient is the wallet whose ATA is the destination, recognised from an ATA-create instruction in the same transaction, the intent's recipient, the allowlist, or the agent itself. An unrecognised token account is reported as an unresolved recipient.
+
+## 6. OPENGUARD_SOL_INTENT_v1
+
+Fields (exactly these, no others): `version`, `kind`, `cluster`, `agent`, `sessionId`, `asset`, `recipient`, `maxAmount`, `nonce`, `notBefore`, `expiresAt`.
+
+- `version` = `"OPENGUARD_SOL_INTENT_v1"`; `kind` = `"transfer"` (other kinds are reserved).
+- `asset` is `"SOL"` or a mint; `agent` and `recipient` are base58 public keys.
+- `maxAmount` and `nonce` are base-10 strings in u64 range with no leading zeros.
+- `notBefore` < `expiresAt`, both integer Unix milliseconds.
+
+**Signing bytes:** UTF-8 of `"openguard-solana:intent:v1\n"` followed by the RFC 8785 canonical form of the intent object. The envelope is `{ intent, signer, signature }` with base58 signer key and base58 64-byte Ed25519 signature.
+
+**Verification:** schema, trusted signer (`intentSigners`), signature, cluster, agent, session, `notBefore <= now < expiresAt`, lifetime at most `maxIntentTtlMs`, and `nonce` strictly greater than the last nonce consumed for that signer.
+
+**Binding:** every outflow must be of `asset`, go to `recipient`, and the total must not exceed `maxAmount`. Outflow seen only in simulation (no decoded destination) fails binding. Failures are `INTENT_BINDING`.
+
+## 7. Simulation evidence
+
+```ts
+interface SimulationEvidence {
+  err: unknown;                       // null on success
+  lamports?: { pre: string; post: string };      // agent wallet
+  tokenBalances: { account; mint; owner; postOwner?; pre; post }[];
+  invokedPrograms: string[];          // from innerInstructions
+}
+```
+
+`collectSimulationEvidence()` builds this from `getMultipleAccounts` (pre-state) and `simulateTransaction` with `innerInstructions: true` and `accounts` (post-state). Rules:
+
+- `err != null`: `SIM_FAILED`.
+- Any invoked program outside core + `extraPrograms`: `CPI_UNLISTED_PROGRAM`.
+- An agent-owned token account whose post owner differs: `SIM_AUTHORITY_CHANGE`.
+- Outflow of an uncapped mint: `SIM_UNCAPPED_ASSET`.
+- SOL outflow is measured net of base fee, priority fee, and 2,100,000 lamports per ATA the agent pays rent for.
+- For fully decoded transactions, observed outflow above decoded outflow: `SIM_HIDDEN_OUTFLOW`.
+
+The effective spend per asset is the larger of decoded and observed.
+
+## 8. Caps
+
+For each asset with outflow, using rolling windows over all sessions of the agent:
+
+- `amount > perTx`: `CAP_PER_TX`
+- `used_1h + pending_holds + amount > hourly`: `CAP_HOURLY`
+- `used_24h + pending_holds + amount > daily`: `CAP_DAILY`
+- `amount > holdAbove`: `HOLD_AMOUNT`
+- no cap entry for the asset: `UNCAPPED_ASSET`
+
+When a human approves a hold, hourly and daily caps are checked again with current usage.
+
+## 9. Audit log
+
+Entry: `{ seq, ts, prevHash, event, hash }`, with `hash = SHA-256(JCS({seq, ts, prevHash, event}))` and `prevHash` of entry 0 equal to 64 zeros. Events: `evaluate`, `evaluate.dry_run`, `hold.decision`, `session.revoke`. The file is JSONL; `AuditLog` refuses to open a file whose chain does not verify.
+
+## 10. Policy file
+
+See `examples/policy.devnet.json`. Unknown fields are an error. All amounts are decimal strings. Defaults: `cluster` devnet, `maxPriorityFeeLamports` 100000, `maxIntentTtlMs` 10 min, `replayWindowMs` 60 s, `maxAttemptsPerWindow` 5, `holdTtlMs` 15 min, `unknownRecipient` hold, `holdAbove` = `perTx`.

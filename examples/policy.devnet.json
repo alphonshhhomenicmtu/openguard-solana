@@ -1,0 +1,26 @@
+{
+  "agentWallet": "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9",
+  "cluster": "devnet",
+  "caps": {
+    "SOL": {
+      "perTx": "100000000",
+      "hourly": "300000000",
+      "daily": "1000000000",
+      "holdAbove": "50000000"
+    },
+    "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+      "perTx": "25000000",
+      "hourly": "50000000",
+      "daily": "200000000",
+      "holdAbove": "10000000"
+    }
+  },
+  "recipientAllowlist": ["9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu"],
+  "unknownRecipient": "hold",
+  "approvalDelegates": [],
+  "extraPrograms": [],
+  "maxPriorityFeeLamports": "50000",
+  "replayWindowMs": 60000,
+  "maxAttemptsPerWindow": 5,
+  "holdTtlMs": 900000
+}

@@ -1,0 +1,49 @@
+{
+  "name": "@openguard-solana/sdk",
+  "version": "0.1.0-preview.1",
+  "description": "Fail-closed transaction firewall for Solana AI agents: program allowlists, dangerous-instruction blocking, BigInt spend caps, signed intents, and a hash-chained audit log. Milestone-1 preview.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "openguard-solana": "./dist/cli/main.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "SPEC.md",
+    "THREAT_MODEL.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm test"
+  },
+  "keywords": [
+    "solana",
+    "ai-agent",
+    "mcp",
+    "firewall",
+    "spl-token",
+    "security"
+  ],
+  "devDependencies": {
+    "@solana/spl-token": "0.4.14",
+    "@solana/web3.js": "1.98.4",
+    "@types/node": "24.19.2",
+    "typescript": "6.0.3",
+    "vitest": "5.1.0"
+  }
+}

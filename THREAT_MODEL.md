@@ -1,0 +1,61 @@
+# Threat Model
+
+Scope: OpenGuard-Solana v0.1 (Milestone-1 preview). This covers what the firewall defends against, what it assumes, and what it does not cover yet.
+
+## Assets
+
+- SOL and SPL balances of the agent wallet.
+- Authority over the agent's token accounts (owner, close authority, delegates).
+- The integrity of the spend ledger and audit log.
+
+## Trust assumptions
+
+1. **The signer is separate and honest.** It signs only message bytes whose SHA-256 matches an `AutoApprove` (or human-approved) decision. If the agent can reach the key directly, no firewall helps.
+2. **The policy file is written by the operator** and is not writable by the agent.
+3. **The state directory is not writable by the agent.** An agent that can edit `state.json` can erase its spend history. `audit.jsonl` tampering is detectable, not preventable.
+4. **RPC answers are honest** when lookup tables or simulation come from RPC. A lying RPC can hide a lookup-table key or fake simulation output. Use a node you trust; M2 adds multi-RPC cross-checks.
+5. **Intent signing keys** belong to the orchestrator and are never given to the agent.
+
+## Attacker
+
+An LLM agent that has been prompt-injected (through a web page, token metadata, a memo, a tool result) and now builds transactions that serve the attacker. It can call every MCP tool, retry as often as it likes, and send arbitrary bytes.
+
+## Threats and mitigations
+
+| # | Threat | Mitigation | Test |
+| --- | --- | --- | --- |
+| T1 | Drain SOL to attacker in one large transfer | Per-tx cap, BigInt | `rejects a SOL drain above the per-tx cap` |
+| T2 | Drain in many small transfers in one tx, or many txs | Per-tx sum, rolling 1h / 24h caps shared across sessions | `split across many small transfers`, `hourly cap`, `24h cap`, `shared across sessions` |
+| T3 | Hand token account to attacker via `SetAuthority` | Always blocked | `SetAuthority hijack` (Token and Token-2022) |
+| T4 | Sweep rent and balance with `CloseAccount` | Always blocked | `CloseAccount drain` |
+| T5 | Unlimited delegate via `Approve`/`ApproveChecked` | `u64::MAX` blocked; others need listed delegate and a human | `unlimited ApproveChecked`, `Approve to a delegate that is not in policy` |
+| T6 | Unknown program that CPIs into Token with the agent's accounts | Top-level program allowlist; CPI allowlist via simulation | `disguised unknown program`, `CPI into a program outside the allowlist` |
+| T7 | Recipient hidden behind an address lookup table | Full ALT resolution before analysis; fail closed | `ALT` tests |
+| T8 | Hand the wallet to another program with `System::Assign` | Blocked | `System Assign` |
+| T9 | Durable nonce so a tx stays valid after review | `AdvanceNonceAccount` blocked | `durable-nonce` |
+| T10 | Burn SOL through priority fees | `maxPriorityFeeLamports` | `priority fee` |
+| T11 | Integer overflow or float rounding in amounts | BigInt end to end; decimal-string policy and intents | `u64::MAX`, `sum past 2^64`, `2^53 + 1` |
+| T12 | Malformed bytes that confuse the parser | Strict decoder, exact lengths, fuzzing | `malformed wire bytes`, 2,000-case fuzz |
+| T13 | Replay an approved tx or retry until something slips | Tx-hash and idempotency consumption; retry-storm limit | `replay`, `retry storm`, `idempotency key` |
+| T14 | Race parallel requests past a cap | Check and commit in one synchronous section; pending holds reserve headroom | `parallel requests cannot jointly exceed the cap` |
+| T15 | Forge, alter, or replay an intent | Ed25519 over JCS bytes, trusted signer list, monotonic nonce, TTL bounds | intent suite |
+| T16 | Valid intent, different transaction | Binding of asset, recipient, max amount | `pays someone other than`, `pays more than`, `different asset` |
+| T17 | Hidden outflow through Token-2022 hooks or fees | Extra accounts rejected statically; simulation outflow must not exceed decoded | `transfer-hook extra accounts`, `hidden outflow` |
+| T18 | Agent approves its own hold | No MCP tool for approvals; CLI only | `exposes exactly the six proposal tools` |
+| T19 | Agent keeps going after compromise is noticed | Session revocation rejects new requests and pending holds | `revoked session` |
+| T20 | Rewrite history to hide a drain | Hash-chained audit log; corrupt log refuses to load | audit suite |
+| T21 | Reset caps by restarting the process | State persisted with atomic rename and reloaded | `persists the ledger` |
+
+## Out of scope for M1
+
+- **Compromised signer or host.** If the attacker has the key or root on the box, the firewall is bypassed.
+- **Opaque programs.** Swap routers and other undecoded programs are only cleared with simulation evidence and a human. The firewall can measure what leaves but not where it goes.
+- **Token-2022 extensions.** Transfer fees, hooks, confidential transfers and other extensions are rejected rather than modelled. M2 will decode the common ones.
+- **Multi-process state.** The JSON store is safe for a single process. Running several firewall processes on one state directory can lose updates. M2 adds SQLite/Redis stores with locking.
+- **Fees inside caps.** Base and priority fees are bounded per tx but not counted against SOL caps.
+- **Denial of service.** An attacker who can call the firewall can fill the hold queue or trip retry-storm limits for its own session. That fails safe (nothing is approved) but can block legitimate work in that session.
+- **Economic attacks** such as sandwiching a swap the human approved.
+
+## Reporting
+
+Please report vulnerabilities privately through GitHub security advisories on this repository rather than in a public issue.
