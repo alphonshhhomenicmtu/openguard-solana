@@ -57,14 +57,29 @@ export function policy(overrides: Record<string, unknown> = {}): Policy {
   return parsePolicy({ ...BASE_POLICY, ...overrides });
 }
 
-export function firewall(overrides: Record<string, unknown> = {}, tables: Record<string, string[]> = {}): Firewall {
+/** A test clock the caller moves explicitly. Time only ever reaches the firewall through FirewallOptions.clock. */
+export interface ManualClock {
+  now: () => number;
+  set: (t: number) => void;
+}
+
+export function manualClock(start = T0): ManualClock {
+  let t = start;
+  return { now: () => t, set: (v) => (t = v) };
+}
+
+export function firewall(
+  overrides: Record<string, unknown> = {},
+  tables: Record<string, string[]> = {},
+  clock?: () => number,
+): Firewall {
   let now = T0;
   return new Firewall({
     policy: policy(overrides),
     state: new FirewallState(),
     audit: new AuditLog(),
     lookupResolver: new StaticLookupResolver(tables),
-    clock: () => now++,
+    clock: clock ?? (() => now++),
   });
 }
 

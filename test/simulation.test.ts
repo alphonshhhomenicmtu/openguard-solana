@@ -59,10 +59,10 @@ describe("simulation balance-delta guard", () => {
     expect(codes(await firewall().evaluate({ tx: usdcTx(1n), sessionId: "s", simulation: sim }))).toEqual(["SIM_MALFORMED"]);
   });
 
-  it("holds an opt-in opaque program when no simulation is given", async () => {
+  it("rejects an opt-in opaque program when no simulation is given (THREAT_MODEL: simulation AND a human)", async () => {
     const d = await firewall().evaluate({ tx: v0Tx([opaque(ROUTER, [AGENT, ata(AGENT)])]), sessionId: "s" });
-    expect(d.verdict).toBe("HoldForHuman");
-    expect(codes(d)).toEqual(["HOLD_OPAQUE_PROGRAM"]);
+    expect(d.verdict).toBe("Reject");
+    expect(codes(d)).toEqual(["OPAQUE_REQUIRES_SIMULATION"]);
   });
 
   it("holds an opaque program whose simulation shows funds leaving, and counts them against caps", async () => {
@@ -76,9 +76,13 @@ describe("simulation balance-delta guard", () => {
     expect(codes(await firewall().evaluate({ tx: v0Tx([opaque(ROUTER, [AGENT, ata(AGENT)])]), sessionId: "s", simulation: sim }))).toContain("CAP_PER_TX");
   });
 
-  it("approves an opaque program when simulation proves nothing leaves", async () => {
-    const sim = evidence({ invokedPrograms: [TOKEN_PROGRAM_ID.toBase58()] }, "5", "5");
-    expect((await firewall().evaluate({ tx: v0Tx([opaque(ROUTER, [AGENT, ata(AGENT)])]), sessionId: "s", simulation: sim })).verdict).toBe("AutoApprove");
+  it("still holds an opaque program when simulation shows zero balance change (state-only CPI)", async () => {
+    // A zero-delta simulation can hide a protocol-level delegate or withdraw-authority change.
+    const sim = evidence({ invokedPrograms: [TOKEN_PROGRAM_ID.toBase58()], lamports: { pre: "5000000000", post: "5000000000" } }, "5", "5");
+    const d = await firewall().evaluate({ tx: v0Tx([opaque(ROUTER, [AGENT, ata(AGENT)])]), sessionId: "s", simulation: sim });
+    expect(d.verdict).toBe("HoldForHuman");
+    expect(codes(d)).toEqual(["HOLD_OPAQUE_PROGRAM"]);
+    expect(d.spend).toEqual({});
   });
 });
 

@@ -38,7 +38,8 @@ export interface EvaluateRequest {
   simulation?: SimulationEvidence;
   /** Evaluate without changing any state (no spend, no nonce, no replay mark). */
   dryRun?: boolean;
-  now?: number;
+  // There is deliberately no `now` field. Time comes only from FirewallOptions.clock,
+  // so a caller (or an MCP client) cannot push the clock forward to escape rolling caps.
 }
 
 export interface Decision {
@@ -67,12 +68,16 @@ const DEFAULT_UNITS_PER_IX = 200_000n;
 const MAX_UNITS = 1_400_000n;
 
 interface Outflow {
+  /** transfer: funds leave; ata_rent: agent pays rent for someone else's ATA; approve: delegate allowance. */
+  kind: "transfer" | "ata_rent" | "approve";
   asset: string;
   amount: bigint;
   /** Recipient wallet when known; otherwise the raw destination account. */
   recipient: string;
   recipientResolved: boolean;
   instruction: number;
+  /** For ata_rent: the mint of the ATA being created. */
+  ataMint?: string;
 }
 
 interface Analysis {
@@ -102,7 +107,7 @@ export class Firewall {
   }
 
   async evaluate(req: EvaluateRequest): Promise<Decision> {
-    const now = req.now ?? this.clock();
+    const now = this.clock();
     const dryRun = req.dryRun === true;
     try {
       return await this.evaluateInner(req, now, dryRun);
@@ -178,9 +183,16 @@ export class Firewall {
     const claimed = (req.intent as { intent?: { recipient?: unknown } } | undefined)?.intent?.recipient;
     const a = this.analyze(tx, accounts, typeof claimed === "string" && isPubkey(claimed) ? [claimed] : []);
 
-    // 7. Simulation evidence, when supplied, can only make the verdict stricter,
-    //    except that it is the only way to clear an opaque program.
-    if (req.simulation !== undefined && a.reject.length === 0) {
+    // 7. Simulation evidence, when supplied, can only make the verdict stricter.
+    //    Opaque programs need BOTH simulation evidence and a human: simulation shows
+    //    balance deltas, not state changes (a delegate set inside a protocol, a new
+    //    withdraw authority), so a zero-delta simulation never clears one on its own.
+    if (a.opaque.length > 0 && req.simulation === undefined) {
+      a.reject.push({
+        code: "OPAQUE_REQUIRES_SIMULATION",
+        detail: `opaque program(s) ${a.opaque.join(", ")} require simulation evidence before a human can review them`,
+      });
+    } else if (req.simulation !== undefined && a.reject.length === 0) {
       const finding = checkSimulation({
         evidence: req.simulation,
         agent: p.agentWallet,
@@ -196,16 +208,14 @@ export class Firewall {
         for (const [asset, amount] of finding.observed) {
           if (amount > (a.spend.get(asset) ?? 0n)) a.spend.set(asset, amount);
         }
-        if (a.opaque.length > 0 && finding.observed.size > 0) {
-          // Simulation tells us how much leaves, not where it goes.
-          a.hold.push({ code: "HOLD_OPAQUE_PROGRAM", detail: "opaque program moves funds to an unverified destination" });
+        if (a.opaque.length > 0) {
+          // Simulation tells us how much leaves, not where it goes or what state changed.
+          a.hold.push({
+            code: "HOLD_OPAQUE_PROGRAM",
+            detail: `opaque program(s) ${a.opaque.join(", ")} always need a human, even when simulation shows no balance change`,
+          });
         }
       }
-    } else if (a.opaque.length > 0) {
-      a.hold.push({
-        code: "HOLD_OPAQUE_PROGRAM",
-        detail: `opaque program(s) ${a.opaque.join(", ")} require simulation evidence or a human`,
-      });
     }
 
     // 8. Intent binding.
@@ -239,6 +249,8 @@ export class Firewall {
     // 9. Recipient allowlist (a valid signed intent already authorises its recipient).
     if (p.recipientAllowlist && !intent) {
       for (const o of a.outflows) {
+        // Delegates are gated by policy.approvalDelegates, a dedicated allowlist.
+        if (o.kind === "approve") continue;
         if (o.recipientResolved && p.recipientAllowlist.has(o.recipient)) continue;
         const reason = {
           code: "UNKNOWN_RECIPIENT",
@@ -378,7 +390,7 @@ export class Firewall {
             break;
           }
           add(SOL, act.lamports);
-          out.outflows.push({ asset: SOL, amount: act.lamports, recipient: act.to, recipientResolved: true, instruction: i });
+          out.outflows.push({ kind: "transfer", asset: SOL, amount: act.lamports, recipient: act.to, recipientResolved: true, instruction: i });
           break;
         case "create_account":
           nonBudget++;
@@ -387,7 +399,7 @@ export class Firewall {
             break;
           }
           add(SOL, act.lamports);
-          out.outflows.push({ asset: SOL, amount: act.lamports, recipient: act.newAccount, recipientResolved: true, instruction: i });
+          out.outflows.push({ kind: "transfer", asset: SOL, amount: act.lamports, recipient: act.newAccount, recipientResolved: true, instruction: i });
           break;
         case "spl_transfer": {
           nonBudget++;
@@ -407,6 +419,7 @@ export class Firewall {
           add(mint, act.amount);
           const owner = ownerOf(act.destination, mint, act.program);
           out.outflows.push({
+            kind: "transfer",
             asset: mint,
             amount: act.amount,
             recipient: owner ?? act.destination,
@@ -439,6 +452,11 @@ export class Firewall {
             reject("APPROVE", `approval of ${act.amount} exceeds per-tx cap ${caps.perTx}`);
             break;
           }
+          // An allowance is spend the delegate can take at any time: count it in full,
+          // so several approvals sum toward perTx/hourly/daily, reserve headroom while
+          // held, are recorded on human approval, and are visible to intent binding.
+          add(mint!, act.amount);
+          out.outflows.push({ kind: "approve", asset: mint!, amount: act.amount, recipient: act.delegate, recipientResolved: true, instruction: i });
           out.hold.push({ code: "HOLD_APPROVE", detail: `delegate ${act.delegate} for ${act.amount} needs a human`, instruction: i });
           break;
         }
@@ -448,7 +466,25 @@ export class Firewall {
             reject("MALFORMED_INSTRUCTION", "ATA create address does not match owner/mint derivation");
             break;
           }
-          if (act.payer === agent) out.solOverhead += ATA_RENT_ALLOWANCE;
+          if (act.payer !== agent) break;
+          if (act.owner === agent) {
+            // The agent's own ATA: rent stays with the agent and can be reclaimed by it.
+            out.solOverhead += ATA_RENT_ALLOWANCE;
+            break;
+          }
+          // Rent for someone else's ATA is SOL that leaves: the owner can close the
+          // account and keep the rent. Count it as spend and as an outflow to the owner,
+          // so it is subject to SOL caps, the recipient allowlist, and intent binding.
+          add(SOL, ATA_RENT_ALLOWANCE);
+          out.outflows.push({
+            kind: "ata_rent",
+            asset: SOL,
+            amount: ATA_RENT_ALLOWANCE,
+            recipient: act.owner,
+            recipientResolved: true,
+            instruction: i,
+            ataMint: act.mint,
+          });
           break;
         case "spl_revoke":
         case "spl_sync_native":
@@ -484,7 +520,14 @@ export class Firewall {
   private checkBinding(intent: SolIntent, a: Analysis): Reason[] {
     const reasons: Reason[] = [];
     let total = 0n;
+    // Paying rent for the intent recipient's ATA of the intent asset is part of
+    // delivering that intent. It still counts against SOL caps (step 10).
+    const rentCovered = new Map<string, bigint>();
     for (const o of a.outflows) {
+      if (o.kind === "ata_rent" && o.asset !== intent.asset && o.recipient === intent.recipient && o.ataMint === intent.asset) {
+        rentCovered.set(o.asset, (rentCovered.get(o.asset) ?? 0n) + o.amount);
+        continue;
+      }
       if (o.asset !== intent.asset) {
         reasons.push({ code: "INTENT_BINDING", detail: `outflow of ${o.asset} is not covered by the intent (asset ${intent.asset})`, instruction: o.instruction });
         continue;
@@ -496,7 +539,7 @@ export class Firewall {
     }
     const flagged = new Set(a.outflows.filter((o) => o.asset !== intent.asset).map((o) => o.asset));
     for (const [asset, amount] of a.spend) {
-      if (asset !== intent.asset && amount > 0n && !flagged.has(asset)) {
+      if (asset !== intent.asset && amount > (rentCovered.get(asset) ?? 0n) && !flagged.has(asset)) {
         reasons.push({ code: "INTENT_BINDING", detail: `observed outflow of ${asset} is not covered by the intent` });
       }
     }
@@ -575,6 +618,8 @@ export class Firewall {
     for (const [asset, amount] of spend) {
       const caps = this.policy.caps.get(asset);
       if (!caps) return reject("UNCAPPED_ASSET", `no cap for ${asset}`);
+      // The policy may have been tightened while the hold was pending.
+      if (amount > caps.perTx) return reject("CAP_PER_TX", `${asset} ${amount} exceeds per-tx cap ${caps.perTx}`);
       const used = this.state.usage(asset, now);
       const otherPending = this.state.pendingHoldSpend(asset, now) - amount;
       if (used.hourly + otherPending + amount > caps.hourly) return reject("CAP_HOURLY", `${asset} hourly cap reached`);

@@ -26,9 +26,10 @@ An LLM agent that has been prompt-injected (through a web page, token metadata, 
 | --- | --- | --- | --- |
 | T1 | Drain SOL to attacker in one large transfer | Per-tx cap, BigInt | `rejects a SOL drain above the per-tx cap` |
 | T2 | Drain in many small transfers in one tx, or many txs | Per-tx sum, rolling 1h / 24h caps shared across sessions | `split across many small transfers`, `hourly cap`, `24h cap`, `shared across sessions` |
+| T2a | Launder SOL as rent: agent pays for attacker-owned ATAs, attacker closes them | Rent for non-agent ATAs is SOL spend and an outflow to the owner: caps, allowlist, intent binding | `R1 P1-a` suite |
 | T3 | Hand token account to attacker via `SetAuthority` | Always blocked | `SetAuthority hijack` (Token and Token-2022) |
 | T4 | Sweep rent and balance with `CloseAccount` | Always blocked | `CloseAccount drain` |
-| T5 | Unlimited delegate via `Approve`/`ApproveChecked` | `u64::MAX` blocked; others need listed delegate and a human | `unlimited ApproveChecked`, `Approve to a delegate that is not in policy` |
+| T5 | Unlimited delegate via `Approve`/`ApproveChecked` | `u64::MAX` blocked; others need listed delegate and a human; allowances count as spend (summed per tx, rolling caps, hold headroom, intent binding) | `unlimited ApproveChecked`, `Approve to a delegate that is not in policy`, `R1 P1-b` suite |
 | T6 | Unknown program that CPIs into Token with the agent's accounts | Top-level program allowlist; CPI allowlist via simulation | `disguised unknown program`, `CPI into a program outside the allowlist` |
 | T7 | Recipient hidden behind an address lookup table | Full ALT resolution before analysis; fail closed | `ALT` tests |
 | T8 | Hand the wallet to another program with `System::Assign` | Blocked | `System Assign` |
@@ -45,11 +46,14 @@ An LLM agent that has been prompt-injected (through a web page, token metadata, 
 | T19 | Agent keeps going after compromise is noticed | Session revocation rejects new requests and pending holds | `revoked session` |
 | T20 | Rewrite history to hide a drain | Hash-chained audit log; corrupt log refuses to load | audit suite |
 | T21 | Reset caps by restarting the process | State persisted with atomic rename and reloaded | `persists the ledger` |
+| T22 | Opaque program changes state without moving balances | No simulation: reject. With simulation: always a human, even at zero delta | `R1 P1-c` suite |
+| T23 | Spoof the clock to escape rolling windows | No time field on requests; clock only from `FirewallOptions.clock` | `ignores a caller-supplied now` |
+| T24 | Policy tightened while a hold waits | `approveHold` re-checks per-tx, hourly and daily caps under current policy | `approveHold re-checks perTx` |
 
 ## Out of scope for M1
 
 - **Compromised signer or host.** If the attacker has the key or root on the box, the firewall is bypassed.
-- **Opaque programs.** Swap routers and other undecoded programs are only cleared with simulation evidence and a human. The firewall can measure what leaves but not where it goes.
+- **Opaque programs.** Swap routers and other undecoded programs are only cleared with simulation evidence and a human; without evidence they are rejected. The firewall can measure what leaves but not where it goes, and it cannot see state changes that move no balance.
 - **Token-2022 extensions.** Transfer fees, hooks, confidential transfers and other extensions are rejected rather than modelled. M2 will decode the common ones.
 - **Multi-process state.** The JSON store is safe for a single process. Running several firewall processes on one state directory can lose updates. M2 adds SQLite/Redis stores with locking.
 - **Fees inside caps.** Base and priority fees are bounded per tx but not counted against SOL caps.

@@ -20,7 +20,7 @@ OpenGuard-Solana closes those gaps without ever touching a private key.
 | --- | --- |
 | Wire decoding | Own bounds-checked decoder for legacy and v0 messages. Truncated input, trailing bytes, bad compact-u16, duplicate keys, out-of-range indexes: `Reject`. |
 | Lookup tables | Resolves every ALT key (static map or RPC). Missing, deactivated, short, or duplicate-loading tables: `Reject`. |
-| Program allowlist | System, SPL Token, Token-2022, Associated Token, Memo, Compute Budget. Anything else is `Reject`, unless opted in through `extraPrograms`, in which case it needs simulation evidence or a human. |
+| Program allowlist | System, SPL Token, Token-2022, Associated Token, Memo, Compute Budget. Anything else is `Reject`, unless opted in through `extraPrograms`, in which case it needs simulation evidence and a human. |
 | Instruction allowlist | Only known-safe instruction types pass. `SetAuthority`, `CloseAccount`, `Assign`, durable-nonce `AdvanceNonceAccount`, `MintTo`, transfer-hook extra accounts and unknown extensions are blocked. |
 | Approvals | Unlimited (`u64::MAX`) delegation is always rejected. Bounded approvals to a listed delegate go to a human. |
 | Spend caps | Per-transaction, rolling 1h and rolling 24h caps per asset (`SOL` or mint). All math is `BigInt`; amounts in policy files are decimal strings, never floats. Pending holds reserve headroom. |
@@ -119,13 +119,17 @@ The SDK exports `intentSigningBytes()` and `verifySignedIntent()`. It has no sig
 
 ## Tests
 
-134 Vitest tests across six files. Transactions in the tests are built with the reference `@solana/web3.js` and `@solana/spl-token` encoders (dev dependencies only), so the decoder is checked against the real wire format and not against itself. Adversarial fixtures include:
+154 Vitest tests across seven files. Transactions in the tests are built with the reference `@solana/web3.js` and `@solana/spl-token` encoders (dev dependencies only), so the decoder is checked against the real wire format and not against itself. Adversarial fixtures include:
 
 - SOL drain over cap, and the same drain split into 12 small transfers
 - `SetAuthority` hijack smuggled after a legitimate transfer (Token and Token-2022)
 - `CloseAccount` drain to the attacker
 - Unknown program receiving the Token program for a CPI
 - Unlimited `ApproveChecked`, and `Approve` to an unlisted delegate
+- Several bounded approvals summed past the per-tx cap, and an approval piggybacked on an unrelated intent
+- SOL laundered as rent for attacker-owned ATAs (per-tx, hourly, allowlist, intent)
+- Opaque program with no simulation, and with a zero-delta simulation
+- A caller-supplied clock, and a hold approved after policy was tightened
 - Retry storm, tx replay, idempotency-key reuse
 - `u64::MAX` transfers, a sum past 2^64, and a cap that a `Number` would round past (2^53 + 1)
 - Durable nonce, `System::Assign`, priority-fee burn, duplicate compute budget
@@ -134,7 +138,7 @@ The SDK exports `intentSigningBytes()` and `verifySignedIntent()`. It has no sig
 - 2,000 mutated byte strings through the decoder
 - 20 parallel requests racing the hourly cap (exactly 5 approved)
 
-An attack-corpus test runs 15 fixtures and asserts zero `AutoApprove`.
+An attack-corpus test runs 15 fixtures and an R1 exploit corpus runs 9 more scenarios (with their own policies and intents); both assert zero `AutoApprove`.
 
 ## What is not done yet
 

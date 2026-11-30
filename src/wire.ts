@@ -228,7 +228,7 @@ export function decodeTransaction(input: Uint8Array): DecodedTransaction {
   return { signatures, message };
 }
 
-/** Accept a transaction as raw bytes, base64, or base58. */
+/** Accept a transaction as raw bytes or canonical base64. Base58 and other encodings are rejected. */
 export function parseTransactionInput(input: Uint8Array | string): DecodedTransaction {
   if (typeof input !== "string") return decodeTransaction(input);
   const text = input.trim();

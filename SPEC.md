@@ -68,9 +68,11 @@ Every decoder requires the exact data length and account count for the layout. A
 
 **Token transfers.** The authority must be `agentWallet` and the source must be the agent's associated token account for the mint and token program. For plain `Transfer` (no mint in the instruction) the mint is found by matching the source against the agent's ATA for each capped mint; no match is `UNRESOLVED_MINT`. Extra accounts (multisig signers or transfer-hook accounts) are rejected.
 
-**Approvals.** `amount == u64::MAX` is always `UNLIMITED_APPROVE`. The owner must be the agent, the delegate must be in `approvalDelegates`, the mint must be capped, and the amount must not exceed `perTx`. A valid approval is always `HOLD_APPROVE`.
+**Approvals.** `amount == u64::MAX` is always `UNLIMITED_APPROVE`. The owner must be the agent, the delegate must be in `approvalDelegates`, the mint must be capped, and the amount must not exceed `perTx`. A valid approval is always `HOLD_APPROVE`. The approved amount counts as spend of that mint in full: several approvals in one transaction are summed against `perTx`, the amount is checked against the rolling caps and reserves headroom while held, it is recorded on human approval, and the delegate is an outflow recipient for intent binding. The recipient allowlist does not apply to delegates; `approvalDelegates` is their allowlist.
 
-**Unknown programs.** A program outside the core set and `extraPrograms` is `UNKNOWN_PROGRAM`. A program in `extraPrograms` is "opaque": it is held (`HOLD_OPAQUE_PROGRAM`) unless simulation proves no capped asset leaves the agent; if simulation shows outflow, the outflow counts against caps and the transaction is still held.
+**ATA rent.** When the agent pays for an ATA it owns, the rent is overhead (the agent can reclaim it). When the agent pays for an ATA owned by anyone else, the 2,100,000-lamport rent allowance is SOL spend and an outflow to the ATA owner, so it is subject to SOL caps, the recipient allowlist and intent binding. A signed intent covers rent for the intent recipient's ATA of the intent mint.
+
+**Unknown programs.** A program outside the core set and `extraPrograms` is `UNKNOWN_PROGRAM`. A program in `extraPrograms` is "opaque". Without simulation evidence it is `OPAQUE_REQUIRES_SIMULATION` (reject). With evidence it is always held (`HOLD_OPAQUE_PROGRAM`), even when simulation shows no balance change, because a state-only CPI (a protocol delegate, a withdraw authority) moves nothing yet. Observed outflow counts against caps.
 
 **Priority fee.** `ceil(price_micro_lamports * units / 1e6)`, where `units` is the explicit limit or 200,000 per non-budget instruction, capped at 1,400,000. Above `maxPriorityFeeLamports`: `PRIORITY_FEE_TOO_HIGH`.
 
@@ -108,7 +110,7 @@ interface SimulationEvidence {
 - Any invoked program outside core + `extraPrograms`: `CPI_UNLISTED_PROGRAM`.
 - An agent-owned token account whose post owner differs: `SIM_AUTHORITY_CHANGE`.
 - Outflow of an uncapped mint: `SIM_UNCAPPED_ASSET`.
-- SOL outflow is measured net of base fee, priority fee, and 2,100,000 lamports per ATA the agent pays rent for.
+- SOL outflow is measured net of base fee, priority fee, and 2,100,000 lamports per agent-owned ATA the agent pays rent for. Rent for other owners' ATAs is decoded SOL spend (section 5), not overhead.
 - For fully decoded transactions, observed outflow above decoded outflow: `SIM_HIDDEN_OUTFLOW`.
 
 The effective spend per asset is the larger of decoded and observed.
@@ -123,7 +125,9 @@ For each asset with outflow, using rolling windows over all sessions of the agen
 - `amount > holdAbove`: `HOLD_AMOUNT`
 - no cap entry for the asset: `UNCAPPED_ASSET`
 
-When a human approves a hold, hourly and daily caps are checked again with current usage.
+When a human approves a hold, per-tx, hourly and daily caps are checked again with current usage and the current policy.
+
+The clock comes only from `FirewallOptions.clock`. `EvaluateRequest` has no time field, so a caller cannot move time forward to escape rolling windows.
 
 ## 9. Audit log
 

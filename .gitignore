@@ -4,3 +4,5 @@ coverage/
 .openguard/
 *.log
 .DS_Store
+GEMINI_WEB_SECURITY_AUDIT_R1.md
+_prompt_gemini_audit.txt

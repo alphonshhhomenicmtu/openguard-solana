@@ -33,6 +33,7 @@ import {
   key,
   legacyTx,
   lut,
+  manualClock,
   memo,
   opaque,
   policy,
@@ -285,22 +286,30 @@ describe("firewall: adversarial fixtures", () => {
 
 describe("firewall: rolling caps and concurrency", () => {
   it("enforces the hourly cap across transactions and frees it after an hour", async () => {
-    const fw = firewall();
+    const clock = manualClock();
+    const fw = firewall({}, {}, clock.now);
     const tx = (n: number) => legacyTx([send(ALICE, 0.4 * SOL), memo(`n${n}`)]);
-    for (let i = 0; i < 5; i++) expect((await fw.evaluate({ tx: tx(i), sessionId: "s", now: T0 + i })).verdict).toBe("AutoApprove");
-    const sixth = await fw.evaluate({ tx: tx(5), sessionId: "s", now: T0 + 10 });
+    for (let i = 0; i < 5; i++) {
+      clock.set(T0 + i);
+      expect((await fw.evaluate({ tx: tx(i), sessionId: "s" })).verdict).toBe("AutoApprove");
+    }
+    clock.set(T0 + 10);
+    const sixth = await fw.evaluate({ tx: tx(5), sessionId: "s" });
     expect(codes(sixth)).toContain("CAP_HOURLY");
-    const later = await fw.evaluate({ tx: tx(6), sessionId: "s", now: T0 + 3_600_001 });
+    clock.set(T0 + 3_600_001);
+    const later = await fw.evaluate({ tx: tx(6), sessionId: "s" });
     expect(later.verdict).toBe("AutoApprove");
   });
 
   it("enforces the 24h cap even when every hour is under its cap", async () => {
-    const fw = firewall();
+    const clock = manualClock();
+    const fw = firewall({}, {}, clock.now);
     let n = 0;
     const verdicts: string[] = [];
     for (let h = 0; h < 4; h++) {
       for (let i = 0; i < 4; i++) {
-        const d = await fw.evaluate({ tx: legacyTx([send(ALICE, 0.4 * SOL), memo(`d${n++}`)]), sessionId: "s", now: T0 + h * 3_600_000 + i });
+        clock.set(T0 + h * 3_600_000 + i);
+        const d = await fw.evaluate({ tx: legacyTx([send(ALICE, 0.4 * SOL), memo(`d${n++}`)]), sessionId: "s" });
         verdicts.push(d.verdict === "AutoApprove" ? "ok" : codes(d)[0]!);
       }
     }
@@ -310,16 +319,16 @@ describe("firewall: rolling caps and concurrency", () => {
 
   it("caps are shared across sessions of the same agent", async () => {
     const fw = firewall();
-    for (let i = 0; i < 5; i++) await fw.evaluate({ tx: legacyTx([send(ALICE, 0.4 * SOL), memo(`x${i}`)]), sessionId: `s${i}`, now: T0 });
-    expect(codes(await fw.evaluate({ tx: legacyTx([send(ALICE, 0.4 * SOL)]), sessionId: "fresh", now: T0 }))).toContain("CAP_HOURLY");
+    for (let i = 0; i < 5; i++) await fw.evaluate({ tx: legacyTx([send(ALICE, 0.4 * SOL), memo(`x${i}`)]), sessionId: `s${i}` });
+    expect(codes(await fw.evaluate({ tx: legacyTx([send(ALICE, 0.4 * SOL)]), sessionId: "fresh" }))).toContain("CAP_HOURLY");
   });
 
   it("parallel requests cannot jointly exceed the cap", async () => {
     const tables = { [ALT_ADDR.toBase58()]: [ALICE.toBase58()] };
-    const fw = firewall({}, tables);
+    const fw = firewall({}, tables, () => T0);
     // v0 + lookup table forces an await inside evaluate(), so these interleave.
     const txs = Array.from({ length: 20 }, (_, i) => v0Tx([send(ALICE, 0.4 * SOL), memo(`p${i}`)], [lut(ALT_ADDR, [ALICE])]));
-    const results = await Promise.all(txs.map((tx) => fw.evaluate({ tx, sessionId: "s", now: T0 })));
+    const results = await Promise.all(txs.map((tx) => fw.evaluate({ tx, sessionId: "s" })));
     const approved = results.filter((r) => r.verdict === "AutoApprove");
     expect(approved).toHaveLength(5);
     expect(fw.remaining(T0).SOL!.hourly).toBe("0");
@@ -329,11 +338,16 @@ describe("firewall: rolling caps and concurrency", () => {
     const dir = mkdtempSync(join(tmpdir(), "openguard-"));
     try {
       const mk = () =>
-        new Firewall({ policy: policy(), state: new FirewallState(new FileStore(join(dir, "state.json"))), audit: new AuditLog(join(dir, "audit.jsonl")) });
+        new Firewall({
+          policy: policy(),
+          state: new FirewallState(new FileStore(join(dir, "state.json"))),
+          audit: new AuditLog(join(dir, "audit.jsonl")),
+          clock: () => T0,
+        });
       const a = mk();
-      for (let i = 0; i < 5; i++) await a.evaluate({ tx: legacyTx([send(ALICE, 0.4 * SOL), memo(`r${i}`)]), sessionId: "s", now: T0 });
+      for (let i = 0; i < 5; i++) await a.evaluate({ tx: legacyTx([send(ALICE, 0.4 * SOL), memo(`r${i}`)]), sessionId: "s" });
       const b = mk();
-      expect(codes(await b.evaluate({ tx: legacyTx([send(ALICE, 0.4 * SOL)]), sessionId: "s", now: T0 + 5 }))).toContain("CAP_HOURLY");
+      expect(codes(await b.evaluate({ tx: legacyTx([send(ALICE, 0.4 * SOL)]), sessionId: "s" }))).toContain("CAP_HOURLY");
       expect(b.audit.verify().ok).toBe(true);
       expect(b.audit.all()).toHaveLength(6);
     } finally {
@@ -345,7 +359,7 @@ describe("firewall: rolling caps and concurrency", () => {
 describe("firewall: human approval hold queue", () => {
   it("holds a transfer above the auto-approve threshold and lets a human approve it", async () => {
     const fw = firewall();
-    const d = await fw.evaluate({ tx: legacyTx([send(ALICE, 0.8 * SOL)]), sessionId: "s", now: T0 });
+    const d = await fw.evaluate({ tx: legacyTx([send(ALICE, 0.8 * SOL)]), sessionId: "s" });
     expect(d.verdict).toBe("HoldForHuman");
     expect(codes(d)).toEqual(["HOLD_AMOUNT"]);
     expect(fw.remaining(T0).SOL!.hourly).toBe("1200000000"); // pending holds reserve headroom
@@ -356,20 +370,20 @@ describe("firewall: human approval hold queue", () => {
 
   it("cannot approve the same hold twice", async () => {
     const fw = firewall();
-    const d = await fw.evaluate({ tx: legacyTx([send(ALICE, 0.8 * SOL)]), sessionId: "s", now: T0 });
+    const d = await fw.evaluate({ tx: legacyTx([send(ALICE, 0.8 * SOL)]), sessionId: "s" });
     fw.approveHold(d.holdId!, "joey", T0 + 1);
     expect(codes(fw.approveHold(d.holdId!, "joey", T0 + 2))).toEqual(["HOLD_NOT_PENDING"]);
   });
 
   it("expired holds cannot be approved", async () => {
     const fw = firewall({ holdTtlMs: 1000 });
-    const d = await fw.evaluate({ tx: legacyTx([send(ALICE, 0.8 * SOL)]), sessionId: "s", now: T0 });
+    const d = await fw.evaluate({ tx: legacyTx([send(ALICE, 0.8 * SOL)]), sessionId: "s" });
     expect(codes(fw.approveHold(d.holdId!, "joey", T0 + 5000))).toEqual(["HOLD_NOT_PENDING"]);
   });
 
   it("a human rejection is final and recorded", async () => {
     const fw = firewall();
-    const d = await fw.evaluate({ tx: legacyTx([send(ALICE, 0.8 * SOL)]), sessionId: "s", now: T0 });
+    const d = await fw.evaluate({ tx: legacyTx([send(ALICE, 0.8 * SOL)]), sessionId: "s" });
     expect(fw.rejectHold(d.holdId!, "joey", T0 + 1).verdict).toBe("Reject");
     expect(fw.state.getHold(d.holdId!)!.status).toBe("rejected");
     expect(fw.audit.all().at(-1)!.event.type).toBe("hold.decision");
