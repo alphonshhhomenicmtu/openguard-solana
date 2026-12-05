@@ -13,6 +13,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./grok": {
+      "types": "./dist/grok-adapter.d.ts",
+      "import": "./dist/grok-adapter.js"
     }
   },
   "bin": {

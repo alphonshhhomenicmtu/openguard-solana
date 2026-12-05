@@ -95,6 +95,120 @@ The firewall never signs. Your signer should only sign bytes whose message hash 
 
 A sample client config is in [`examples/mcp.json`](examples/mcp.json). SSE transport and the signer adapter are Milestone 2.
 
+## Using with xAI Grok (Grok API, Grok Build & Grok Bot)
+
+OpenGuard-Solana works with xAI Grok in two ways, with zero extra runtime dependencies:
+
+1. **Grok Build, Grok Bot, and terminal MCP agents** — register the stdio MCP server with [`examples/grok-build-mcp.json`](examples/grok-build-mcp.json):
+
+```json
+{
+  "mcpServers": {
+    "openguard-solana": {
+      "command": "node",
+      "args": [
+        "dist/cli/main.js",
+        "mcp",
+        "--policy",
+        "examples/policy.devnet.json",
+        "--state",
+        ".openguard",
+        "--rpc",
+        "https://api.devnet.solana.com"
+      ],
+      "env": {
+        "NODE_ENV": "production"
+      }
+    }
+  }
+}
+```
+
+The MCP server never receives `XAI_API_KEY` or a Solana private key.
+
+2. **Direct xAI Grok API middleware (`GrokClient` + `guardGrokToolCalls`)** — wrap calls to `https://api.x.ai/v1/chat/completions` (`grok-3`, `grok-4`, `grok-code`, or any snapshot ID) and run every returned `tool_calls` entry through the fail-closed policy guard before dispatch:
+
+```ts
+import {
+  AuditLog,
+  GrokClient,
+  GrokGuardState,
+  grokPolicyFromSolanaPolicy,
+  guardGrokToolCalls,
+  mcpToolsToGrokTools,
+  parsePolicy,
+} from "@openguard-solana/sdk";
+
+// Reads XAI_API_KEY from process.env; rejects non-HTTPS baseUrl; redacts keys on error.
+const client = new GrokClient({ model: "grok-3" });
+const state = new GrokGuardState();
+const audit = new AuditLog(".openguard/grok-audit.jsonl");
+
+const grokPolicy = grokPolicyFromSolanaPolicy(parsePolicy(JSON.parse(policyJson)), {
+  openguard_quote_policy: { allowedArgs: [] },
+  transfer_sol: {
+    requiredArgs: ["recipient", "amountLamports", "idempotencyKey"],
+    allowedArgs: ["recipient", "amountLamports", "idempotencyKey", "memo"],
+    requireIdempotencyKey: true,
+    spend: {
+      asset: "SOL",
+      amountField: "amountLamports",
+      recipientField: "recipient",
+      requireBase58Recipient: true,
+    },
+  },
+});
+
+const completion = await client.chatCompletions({
+  messages: [{ role: "user", content: "Send 0.04 SOL to the allowlisted merchant." }],
+  tools: [
+    ...mcpToolsToGrokTools(),
+    {
+      type: "function",
+      function: {
+        name: "transfer_sol",
+        description: "Build a SOL transfer for OpenGuard policy evaluation.",
+        parameters: {
+          type: "object",
+          properties: {
+            recipient: { type: "string" },
+            amountLamports: { type: "string" },
+            idempotencyKey: { type: "string" },
+            memo: { type: "string" },
+          },
+          required: ["recipient", "amountLamports", "idempotencyKey"],
+        },
+      },
+    },
+  ],
+});
+
+const guard = guardGrokToolCalls(completion, grokPolicy, {
+  sessionId: "grok-agent-1",
+  state,
+  audit,
+});
+
+if (!guard.allowed) {
+  // Blocked atomically; inspect guard.reasons and guard.receipt (SHA-256 hash-chained).
+}
+```
+
+What the adapter checks before any tool runs:
+
+- **Transport hardening (`GrokClient`):** HTTPS-only base URLs (no `http://`, no embedded credentials or query strings), per-attempt `AbortController` timeouts, jittered backoff on `5xx`/network faults, `429` cooldown honoring `Retry-After`, and full API key / `Authorization` header redaction in errors, `JSON.stringify`, and `util.inspect`.
+- **Fail-closed tool-call guard (`guardGrokToolCalls`):** strict RFC 8259 JSON parsing (blocks malformed JSON, non-object roots, duplicate or `\uXXXX`-escaped duplicate keys, `__proto__`/`constructor`/`prototype`, oversized payloads, and deep nesting), explicit tool and argument allowlists, base58 recipient allowlists, `BigInt` per-call / rolling-window / daily ceilings (including split-spend across calls in one turn), replay blocking on `idempotencyKey` and `tool_call.id`, secret-exfiltration blocking, and canonical SHA-256 receipts appended to `AuditLog`.
+- **Sub-millisecond overhead:** `guardGrokToolCalls` is synchronous and local (no network round-trip). Running 1,000 dry-run evaluations in the offline demo below measures roughly `0.04 ms` p50 (`< 0.3 ms` p99) on Apple Silicon Node 24.
+
+Reproducible offline verification (no `XAI_API_KEY` or network required):
+
+```bash
+npm run build
+npx tsc --noEmit
+npm test
+node examples/grok-tool-guard-demo.ts
+```
+
 ## Signed intents
 
 An orchestrator signs `"openguard-solana:intent:v1\n" + JCS(intent)` with its own Ed25519 key:
@@ -119,7 +233,7 @@ The SDK exports `intentSigningBytes()` and `verifySignedIntent()`. It has no sig
 
 ## Tests
 
-154 Vitest tests across seven files. Transactions in the tests are built with the reference `@solana/web3.js` and `@solana/spl-token` encoders (dev dependencies only), so the decoder is checked against the real wire format and not against itself. Adversarial fixtures include:
+177 Vitest tests across eight files (154 core Solana firewall tests plus 23 xAI Grok adapter and tool-call guard tests). Transactions in the tests are built with the reference `@solana/web3.js` and `@solana/spl-token` encoders (dev dependencies only), so the decoder is checked against the real wire format and not against itself. Adversarial fixtures include:
 
 - SOL drain over cap, and the same drain split into 12 small transfers
 - `SetAuthority` hijack smuggled after a legitimate transfer (Token and Token-2022)
@@ -137,6 +251,7 @@ The SDK exports `intentSigningBytes()` and `verifySignedIntent()`. It has no sig
 - Hidden simulation outflow, CPI to an unlisted program, owner change
 - 2,000 mutated byte strings through the decoder
 - 20 parallel requests racing the hourly cap (exactly 5 approved)
+- xAI Grok tool-call attacks: duplicate and unicode-escaped JSON keys, prototype keys, prompt-injected spend/recipient overrides, split-spend batches, idempotency/`tool_call.id` replays, secret exfiltration, non-HTTPS endpoints, `429` cooldown enforcement, and error redaction
 
 An attack-corpus test runs 15 fixtures and an R1 exploit corpus runs 9 more scenarios (with their own policies and intents); both assert zero `AutoApprove`.
 
@@ -167,8 +282,10 @@ src/
   simulation.ts    balance-delta guard and RPC helpers
   firewall.ts      the evaluation pipeline
   audit.ts         hash-chained audit log
+  grok-adapter.ts  xAI Grok API client and fail-closed tool-call firewall
   mcp/server.ts    stdio MCP server
   cli/main.ts      CLI
+examples/          devnet policy, MCP configs (incl. Grok Build), offline Grok demo
 test/              Vitest suites and fixtures
 docs/ci.example.yml
 ```

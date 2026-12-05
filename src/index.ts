@@ -12,3 +12,4 @@ export * from "./state.js";
 export * from "./simulation.js";
 export * from "./firewall.js";
 export * from "./mcp/server.js";
+export * from "./grok-adapter.js";
