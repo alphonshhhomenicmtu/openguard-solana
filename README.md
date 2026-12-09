@@ -99,7 +99,7 @@ A sample client config is in [`examples/mcp.json`](examples/mcp.json). SSE trans
 
 OpenGuard-Solana works with xAI Grok in two ways, with zero extra runtime dependencies:
 
-1. **Grok Build, Grok Bot, and terminal MCP agents** — register the stdio MCP server with [`examples/grok-build-mcp.json`](examples/grok-build-mcp.json):
+1. **Grok Build, Grok Bot, and terminal MCP agents**: register the stdio MCP server with [`examples/grok-build-mcp.json`](examples/grok-build-mcp.json):
 
 ```json
 {
@@ -126,7 +126,7 @@ OpenGuard-Solana works with xAI Grok in two ways, with zero extra runtime depend
 
 The MCP server never receives `XAI_API_KEY` or a Solana private key.
 
-2. **Direct xAI Grok API middleware (`GrokClient` + `guardGrokToolCalls`)** — wrap calls to `https://api.x.ai/v1/chat/completions` (`grok-3`, `grok-4`, `grok-code`, or any snapshot ID) and run every returned `tool_calls` entry through the fail-closed policy guard before dispatch:
+2. **Direct xAI Grok API middleware (`GrokClient` + `guardGrokToolCalls`)**: wrap calls to `https://api.x.ai/v1/chat/completions` (`grok-3`, `grok-4`, `grok-code`, or any snapshot ID) and run every returned `tool_calls` entry through the fail-closed policy guard before dispatch:
 
 ```ts
 import {
