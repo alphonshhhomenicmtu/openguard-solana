@@ -188,6 +188,13 @@ describe("CLI", () => {
       expect(await main(["audit", "verify", "--state", state])).toBe(0);
       expect(JSON.parse(out.at(-1)!)).toMatchObject({ ok: true, length: 4 });
       expect(await main(["decode", "--tx", b64(5)])).toBe(0);
+      expect(await main(["--help"])).toBe(0);
+      expect(await run(b64(700_000_000))).toBe(3);
+      const { holdId } = JSON.parse(out.at(-1)!) as { holdId: string };
+      const reject = ["hold", "reject", holdId, "--policy", policyFile, "--state", state];
+      expect(await main(reject)).toBe(0);
+      expect(await main(reject)).toBe(1);
+      expect(JSON.parse(out.at(-1)!)).toMatchObject({ reasons: [{ code: "HOLD_NOT_PENDING" }] });
     } finally {
       console.log = log;
       rmSync(dir, { recursive: true, force: true });

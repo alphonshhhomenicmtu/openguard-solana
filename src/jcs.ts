@@ -29,7 +29,7 @@ function write(value: unknown, path: string): string {
       return Object.is(value, -0) ? "0" : JSON.stringify(value);
     case "object": {
       if (Array.isArray(value)) {
-        return `[${value.map((v, i) => write(v, `${path}[${i}]`)).join(",")}]`;
+        return `[${Array.from(value, (v, i) => write(v, `${path}[${i}]`)).join(",")}]`;
       }
       const proto = Object.getPrototypeOf(value) as unknown;
       if (proto !== Object.prototype && proto !== null) {

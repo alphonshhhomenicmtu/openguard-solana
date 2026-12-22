@@ -87,6 +87,31 @@ describe("simulation balance-delta guard", () => {
 });
 
 describe("RPC helpers (mocked transport)", () => {
+  const snapshot = (lamports: number, post: unknown[] | null, err: unknown = null) => {
+    const rpc = new SolanaRpc("mock", async (_, init) => ({
+      ok: true, status: 200,
+      json: async () => ({ result: { value: JSON.parse(init.body).method === "getMultipleAccounts"
+        ? [{ lamports }] : { err, accounts: post } } }),
+    }));
+    return collectSimulationEvidence(rpc, "mock", AGENT.toBase58(), []);
+  };
+
+  it("counts a closed agent account as zero post-balance", async () => {
+    expect(await snapshot(9000, [null])).toMatchObject({ lamports: { pre: "9000", post: "0" } });
+  });
+
+  it("refuses incomplete successful simulations", async () => {
+    await expect(snapshot(1, [])).rejects.toThrow(/incomplete/);
+    await expect(snapshot(1, null)).rejects.toThrow(/incomplete/);
+  });
+
+  it("preserves an RPC simulation failure without account data", async () => {
+    expect(await snapshot(1, null, "failed")).toMatchObject({ err: "failed" });
+  });
+
+  it("refuses rounded RPC balances", async () => {
+    await expect(snapshot(Number.MAX_SAFE_INTEGER + 1, [null])).rejects.toThrow(/imprecise/);
+  });
   function tokenAccountData(mint: typeof AGENT, owner: typeof AGENT, amount: bigint): string {
     const b = Buffer.alloc(165);
     b.set(decodePubkey(mint.toBase58()), 0);

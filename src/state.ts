@@ -28,6 +28,7 @@ export interface HoldItem {
   spend: Record<string, string>;
   intentSigner?: string;
   intentNonce?: string;
+  intentExpiresAt?: number;
   status: "pending" | "approved" | "rejected" | "expired";
   decidedAt?: number;
   decidedBy?: string;
@@ -188,7 +189,10 @@ export class FirewallState {
 
   listHolds(now: number): HoldItem[] {
     for (const h of this.holds.values()) {
-      if (h.status === "pending" && now >= h.expiresAt) h.status = "expired";
+      // Older signed holds lack a verifiable deadline. Require a fresh intent.
+      const staleIntent = h.intentSigner !== undefined &&
+        (h.intentExpiresAt === undefined || now >= h.intentExpiresAt);
+      if (h.status === "pending" && (now >= h.expiresAt || staleIntent)) h.status = "expired";
     }
     return [...this.holds.values()];
   }

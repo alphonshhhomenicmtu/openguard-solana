@@ -232,8 +232,11 @@ export function decodeTransaction(input: Uint8Array): DecodedTransaction {
 export function parseTransactionInput(input: Uint8Array | string): DecodedTransaction {
   if (typeof input !== "string") return decodeTransaction(input);
   const text = input.trim();
+  if (text.length > 4 * Math.ceil(PACKET_DATA_SIZE / 3)) throw new WireError("transaction exceeds packet size");
   if (!/^[A-Za-z0-9+/]+={0,2}$/.test(text) || text.length % 4 !== 0) {
     throw new WireError("transaction string is not canonical base64");
   }
-  return decodeTransaction(Uint8Array.from(Buffer.from(text, "base64")));
+  const bytes = Buffer.from(text, "base64");
+  if (bytes.toString("base64") !== text) throw new WireError("transaction string is not canonical base64");
+  return decodeTransaction(Uint8Array.from(bytes));
 }

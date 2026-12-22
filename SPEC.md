@@ -127,6 +127,8 @@ For each asset with outflow, using rolling windows over all sessions of the agen
 
 When a human approves a hold, per-tx, hourly and daily caps are checked again with current usage and the current policy.
 
+Signed holds expire at the earlier of the policy deadline and the intent deadline. Pending signed holds saved by older builds without an intent deadline expire on review and require fresh authorization.
+
 The clock comes only from `FirewallOptions.clock`. `EvaluateRequest` has no time field, so a caller cannot move time forward to escape rolling windows.
 
 ## 9. Audit log

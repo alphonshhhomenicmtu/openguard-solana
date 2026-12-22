@@ -41,12 +41,15 @@ export function verifyChain(entries: readonly AuditEntry[]): ChainCheck {
 
 export class AuditLog {
   private readonly entries: AuditEntry[] = [];
+  private needsSeparator = false;
 
   /** @param file optional JSONL path; existing entries are loaded and verified. */
   constructor(private readonly file?: string) {
     if (file) mkdirSync(dirname(file), { recursive: true });
     if (file && existsSync(file)) {
-      const lines = readFileSync(file, "utf8").split("\n").filter((l) => l.trim() !== "");
+      const text = readFileSync(file, "utf8");
+      this.needsSeparator = text.length > 0 && !text.endsWith("\n");
+      const lines = text.split("\n").filter((l) => l.trim() !== "");
       for (const line of lines) this.entries.push(JSON.parse(line) as AuditEntry);
       const check = verifyChain(this.entries);
       if (!check.ok) throw new Error(`audit log ${file} is corrupt at seq ${check.brokenAt}: ${check.reason}`);
@@ -57,17 +60,20 @@ export class AuditLog {
     const last = this.entries.at(-1);
     const base = { seq: this.entries.length, ts, prevHash: last ? last.hash : GENESIS_HASH, event };
     const entry: AuditEntry = { ...base, hash: hashEntry(base) };
-    if (this.file) appendFileSync(this.file, JSON.stringify(entry) + "\n");
-    this.entries.push(entry);
+    if (this.file) {
+      appendFileSync(this.file, (this.needsSeparator ? "\n" : "") + JSON.stringify(entry) + "\n");
+      this.needsSeparator = false;
+    }
+    this.entries.push(structuredClone(entry));
     return entry;
   }
 
   all(): readonly AuditEntry[] {
-    return this.entries;
+    return structuredClone(this.entries);
   }
 
   get(seq: number): AuditEntry | undefined {
-    return this.entries[seq];
+    return structuredClone(this.entries[seq]);
   }
 
   head(): string {

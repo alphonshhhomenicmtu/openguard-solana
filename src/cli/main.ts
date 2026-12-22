@@ -10,7 +10,8 @@
 //
 // The CLI never asks for, reads, or stores a private key.
 
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { AuditLog, verifyChain, type AuditEntry } from "../audit.js";
@@ -73,7 +74,7 @@ export async function main(argv: string[]): Promise<number> {
   const [cmd, sub, id] = positionals;
   if (values.help || !cmd) {
     console.log(USAGE);
-    return cmd ? 0 : 2;
+    return values.help ? 0 : 2;
   }
 
   switch (cmd) {
@@ -106,7 +107,7 @@ export async function main(argv: string[]): Promise<number> {
       return decision.verdict === "AutoApprove" ? 0 : decision.verdict === "HoldForHuman" ? 3 : 1;
     }
     case "hold": {
-      if (typeof values.state !== "string") throw new Error("--state is required for hold commands");
+      if (!values.state) throw new Error("--state is required for hold commands");
       const fw = build(values);
       const approver = values.approver ?? process.env.USER ?? "operator";
       if (sub === "list") {
@@ -116,13 +117,13 @@ export async function main(argv: string[]): Promise<number> {
       if ((sub === "approve" || sub === "reject") && id) {
         const d = sub === "approve" ? fw.approveHold(id, approver) : fw.rejectHold(id, approver);
         console.log(json(d));
-        return d.verdict === "AutoApprove" ? 0 : 1;
+        return d.verdict === "AutoApprove" || d.reasons[0]?.code === "HUMAN_REJECTED" ? 0 : 1;
       }
       throw new Error("usage: hold list | hold approve <id> | hold reject <id>");
     }
     case "audit": {
-      if (sub !== "verify" || typeof values.state !== "string") throw new Error("usage: audit verify --state <dir>");
-      const lines = readFileSync(join(values.state, "audit.jsonl"), "utf8").split("\n").filter(Boolean);
+      if (sub !== "verify" || !values.state) throw new Error("usage: audit verify --state <dir>");
+      const lines = readFileSync(join(values.state, "audit.jsonl"), "utf8").split("\n").filter(l => l.trim());
       const result = verifyChain(lines.map((l) => JSON.parse(l) as AuditEntry));
       console.log(json(result));
       return result.ok ? 0 : 1;
@@ -139,7 +140,7 @@ export async function main(argv: string[]): Promise<number> {
   }
 }
 
-const isEntry = process.argv[1] !== undefined && import.meta.url === new URL(`file://${process.argv[1]}`).href;
+const isEntry = import.meta.main ?? (process.argv[1] !== undefined && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href);
 if (isEntry) {
   main(process.argv.slice(2)).then(
     (code) => process.exit(code),

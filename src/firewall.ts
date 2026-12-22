@@ -19,7 +19,7 @@ import { CORE_PROGRAMS, SOL, U64_MAX } from "./programs.js";
 import type { Policy } from "./policy.js";
 import { checkSimulation, type SimulationEvidence } from "./simulation.js";
 import { FirewallState, type HoldItem, type SpendEntry } from "./state.js";
-import { decodeTransaction, parseTransactionInput, WireError, type DecodedTransaction } from "./wire.js";
+import { decodeTransaction, parseTransactionInput, PACKET_DATA_SIZE, WireError, type DecodedTransaction } from "./wire.js";
 
 export type Verdict = "AutoApprove" | "HoldForHuman" | "Reject";
 
@@ -110,7 +110,9 @@ export class Firewall {
     const now = this.clock();
     const dryRun = req.dryRun === true;
     try {
-      return await this.evaluateInner(req, now, dryRun);
+      // Keep the exact bytes evaluated even if the caller reuses its buffer during ALT resolution.
+      const tx = typeof req.tx === "string" || req.tx.length > PACKET_DATA_SIZE ? req.tx : Uint8Array.from(req.tx);
+      return await this.evaluateInner({ ...req, tx }, now, dryRun);
     } catch (err) {
       // Last line of defence: any unexpected error is a Reject.
       const detail = err instanceof Error ? err.message : String(err);
@@ -146,6 +148,7 @@ export class Firewall {
     }
 
     // ---- From here on everything is synchronous, so check-then-commit is atomic.
+    now = this.clock();
 
     // 3. Retry storms and replays.
     const attemptKey = `${sessionId}:${req.idempotencyKey ?? txHash}`;
@@ -227,7 +230,7 @@ export class Firewall {
         a.reject.push({ code: "INTENT_REQUIRED", detail: "policy requires a signed OPENGUARD_SOL_INTENT_v1" });
       } else {
         try {
-          intentSigner = (req.intent as { signer?: unknown }).signer as string;
+          intentSigner = (req.intent as { signer?: string } | null)?.signer;
           intent = verifySignedIntent(req.intent, {
             trustedSigners: p.intentSigners,
             cluster: p.cluster,
@@ -300,17 +303,18 @@ export class Firewall {
         const item: HoldItem = {
           id: holdId,
           createdAt: now,
-          expiresAt: now + p.holdTtlMs,
+          expiresAt: Math.min(now + p.holdTtlMs, intent?.expiresAt ?? Infinity),
           sessionId,
           txHash,
           txBase64: Buffer.from(typeof req.tx === "string" ? Buffer.from(req.tx.trim(), "base64") : req.tx).toString("base64"),
           reasons: a.hold.map((r) => `${r.code}: ${r.detail}`),
-          spend,
+          spend: { ...spend },
           status: "pending",
         };
         if (intent && intentSigner) {
           item.intentSigner = intentSigner;
           item.intentNonce = intent.nonce;
+          item.intentExpiresAt = intent.expiresAt;
         }
         commonCommit();
         this.state.addHold(item);
@@ -634,13 +638,14 @@ export class Firewall {
 
   rejectHold(id: string, approver: string, now: number = this.clock()): Decision {
     const hold = this.state.listHolds(now).find((h) => h.id === id);
-    if (hold && hold.status === "pending") {
-      hold.status = "rejected";
-      hold.decidedAt = now;
-      hold.decidedBy = approver;
+    if (!hold) return this.finishHuman(now, "Reject", [{ code: "HOLD_NOT_FOUND", detail: id }], hold, approver);
+    if (hold.status !== "pending") {
+      return this.finishHuman(now, "Reject", [{ code: "HOLD_NOT_PENDING", detail: `hold is ${hold.status}` }], hold, approver);
     }
-    const reason = hold ? { code: "HUMAN_REJECTED", detail: `rejected by ${approver}` } : { code: "HOLD_NOT_FOUND", detail: id };
-    return this.finishHuman(now, "Reject", [reason], hold, approver);
+    hold.status = "rejected";
+    hold.decidedAt = now;
+    hold.decidedBy = approver;
+    return this.finishHuman(now, "Reject", [{ code: "HUMAN_REJECTED", detail: `rejected by ${approver}` }], hold, approver);
   }
 
   revokeSession(sessionId: string, reason: string, now: number = this.clock()): AuditEntry {
@@ -674,7 +679,7 @@ export class Firewall {
       verdict,
       reasons,
       txHash: hold?.txHash,
-      spend: hold?.spend ?? {},
+      spend: { ...hold?.spend },
       holdId: hold?.id,
       intentHash: undefined,
       dryRun: false,

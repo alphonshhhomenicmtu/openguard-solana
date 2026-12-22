@@ -225,6 +225,11 @@ export async function collectSimulationEvidence(
   ]);
 
   const v = sim.value;
+  if (v.err === null && (!Array.isArray(pre.value) || pre.value.length !== watched.length ||
+      !Array.isArray(v.accounts) || v.accounts.length !== watched.length)) {
+    throw new Error("RPC returned incomplete account snapshots");
+  }
+  if (v.err !== null) return { err: v.err, tokenBalances: [], invokedPrograms: [] };
   const invoked = new Set<string>();
   for (const group of v.innerInstructions ?? []) {
     for (const ix of group.instructions) {
@@ -254,8 +259,13 @@ export async function collectSimulationEvidence(
   const agentPre = pre.value[0];
   const agentPost = postAccounts[0];
   const evidence: SimulationEvidence = { err: v.err, tokenBalances, invokedPrograms: [...invoked] };
-  if (agentPre && agentPost) {
-    evidence.lamports = { pre: String(agentPre.lamports), post: String(agentPost.lamports) };
-  }
+  const balance = (account: RpcAccount | null | undefined): string => {
+    if (account === null) return "0";
+    if (!account || !Number.isSafeInteger(account.lamports) || account.lamports < 0) {
+      throw new Error("RPC returned an invalid or imprecise lamport balance");
+    }
+    return String(account.lamports);
+  };
+  evidence.lamports = { pre: balance(agentPre), post: balance(agentPost) };
   return evidence;
 }

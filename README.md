@@ -28,33 +28,33 @@ OpenGuard-Solana closes those gaps without ever touching a private key.
 | Simulation guard | Optional `simulateTransaction` evidence. Hidden outflow, CPI into an unlisted program, or an owner change on an agent token account: `Reject`. |
 | Replay guard | A message hash or idempotency key is approved once. Retry storms past `maxAttemptsPerWindow` are rejected. |
 | Hold queue | `HoldForHuman` items wait for a person. Caps are re-checked at approval time. Agents cannot approve their own holds: there is no MCP tool for it. |
-| Audit log | Every decision is appended to a SHA-256 hash chain (`audit.jsonl`). Editing, deleting or reordering an entry is detected on load. |
+| Audit log | Every decision is appended to a SHA-256 hash chain (`audit.jsonl`). Verification checks each entry and its links. Detecting tail truncation requires a separately trusted head. |
 
 ## Quick start
 
 Requires Node.js 24.
 
 ```bash
-npm install
-npx tsc --noEmit
+npm ci
+npm run typecheck
 npm test
 npm run build
 ```
 
-Check a transaction (base64, or `@file`) against a policy:
+The unsigned offline fixture sends 1,000,000 lamports to the example policy's allowlisted recipient. Expect `AutoApprove` with fresh state. Repeating the check with the same state triggers replay protection.
 
 ```bash
 node dist/cli/main.js check \
   --policy examples/policy.devnet.json \
   --state .openguard \
   --session demo-1 \
-  --tx @tx.b64
+  --tx @examples/tx.b64
 ```
 
-Exit codes: `0` AutoApprove, `3` HoldForHuman, `1` Reject, `2` usage error. Other commands:
+For `check`, exit codes are `0` AutoApprove, `3` HoldForHuman, `1` Reject and `2` usage error. A successful `hold reject` exits with `0`. Other commands:
 
 ```bash
-node dist/cli/main.js decode --tx @tx.b64
+node dist/cli/main.js decode --tx @examples/tx.b64
 node dist/cli/main.js hold list --policy examples/policy.devnet.json --state .openguard
 node dist/cli/main.js hold approve <id> --policy examples/policy.devnet.json --state .openguard --approver alice
 node dist/cli/main.js audit verify --state .openguard
@@ -233,7 +233,7 @@ The SDK exports `intentSigningBytes()` and `verifySignedIntent()`. It has no sig
 
 ## Tests
 
-177 Vitest tests across eight files (154 core Solana firewall tests plus 23 xAI Grok adapter and tool-call guard tests). Transactions in the tests are built with the reference `@solana/web3.js` and `@solana/spl-token` encoders (dev dependencies only), so the decoder is checked against the real wire format and not against itself. Adversarial fixtures include:
+Run `npm test` to discover only the project's `test/` directory. The nine suites contain 230 core tests and 23 Grok adapter tests. The core count includes separately reported cases from two previously grouped corpora. The fixtures use the reference `@solana/web3.js` and `@solana/spl-token` encoders (dev dependencies only). Adversarial fixtures include:
 
 - SOL drain over cap, and the same drain split into 12 small transfers
 - `SetAuthority` hijack smuggled after a legitimate transfer (Token and Token-2022)
@@ -253,7 +253,7 @@ The SDK exports `intentSigningBytes()` and `verifySignedIntent()`. It has no sig
 - 20 parallel requests racing the hourly cap (exactly 5 approved)
 - xAI Grok tool-call attacks: duplicate and unicode-escaped JSON keys, prototype keys, prompt-injected spend/recipient overrides, split-spend batches, idempotency/`tool_call.id` replays, secret exfiltration, non-HTTPS endpoints, `429` cooldown enforcement, and error redaction
 
-An attack-corpus test runs 15 fixtures and an R1 exploit corpus runs 9 more scenarios (with their own policies and intents); both assert zero `AutoApprove`.
+The original 15 cases require rejection. The nine R1 cases require six rejections and three human reviews. The M1 matrix adds 28 permitted transactions and 12 expected rejections across legacy and v0 messages. These results describe the fixtures only.
 
 ## What is not done yet
 

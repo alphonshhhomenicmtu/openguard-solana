@@ -436,13 +436,9 @@ export const ATTACKS: [string, () => Uint8Array | string, Record<string, unknown
 ];
 
 describe("attack corpus", () => {
-  it(`no adversarial fixture is ever auto-approved (${ATTACKS.length} fixtures)`, async () => {
-    const summary: Record<string, number> = { AutoApprove: 0, HoldForHuman: 0, Reject: 0 };
-    for (const [name, build] of ATTACKS) {
-      const d = await firewall().evaluate({ tx: build(), sessionId: "s" });
-      summary[d.verdict]!++;
-      expect(d.verdict, name).not.toBe("AutoApprove");
-    }
-    expect(summary.AutoApprove).toBe(0);
+  it.each(ATTACKS)("%s", async (_, build) => {
+    const d = await firewall().evaluate({ tx: build(), sessionId: "s" });
+    expect(d.verdict).toBe("Reject");
+    expect(codes(d)).not.toContain("INTERNAL_ERROR");
   });
 });

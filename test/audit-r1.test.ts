@@ -277,7 +277,10 @@ const EXPLOITS: [string, () => Promise<Decision>][] = [
 ];
 
 describe("R1 exploit corpus", () => {
-  it(`no R1 exploit is ever auto-approved (${EXPLOITS.length} fixtures)`, async () => {
-    for (const [name, run] of EXPLOITS) expect((await run()).verdict, name).not.toBe("AutoApprove");
+  it.each(EXPLOITS)("%s", async (name, run) => {
+    const d = await run();
+    const held = name === "ATA rent: attacker ATA with allowlist" || name.startsWith("opaque: zero-delta");
+    expect(d.verdict).toBe(held ? "HoldForHuman" : "Reject");
+    expect(d.reasons.map(r => r.code)).not.toContain("INTERNAL_ERROR");
   });
 });
