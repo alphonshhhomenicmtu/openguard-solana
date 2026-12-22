@@ -39,7 +39,14 @@ for (const program of [TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID]) {
 
 for (const encode of [legacyTx, v0Tx]) {
   describe(encode.name, () => {
-    const guard = () => firewall({ recipientAllowlist: [ALICE.toBase58()], unknownRecipient: "reject" });
+    const guard = () => new Firewall({
+      policy: firewall({ recipientAllowlist: [ALICE.toBase58()], unknownRecipient: "reject" }).policy,
+      mintResolver: async () => {
+        const data = Buffer.alloc(82);
+        data[45] = 1;
+        return { owner: TOKEN_2022_PROGRAM_ID.toBase58(), data };
+      },
+    });
     it.each(safe)("allows %s", async (_, instructions) => {
       const d = await guard().evaluate({ tx: encode(instructions), sessionId: "safe" });
       expect(d).toMatchObject({ verdict: "AutoApprove", reasons: [] });

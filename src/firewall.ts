@@ -15,9 +15,10 @@ import { LookupError, resolveAccounts, type LookupTableResolver, type ResolvedAc
 import { decodeInstruction, type Action } from "./decoders/index.js";
 import { IntentError, intentHash, verifySignedIntent, type SolIntent } from "./intent.js";
 import { associatedTokenAddress } from "./pda.js";
-import { CORE_PROGRAMS, SOL, U64_MAX } from "./programs.js";
+import { CORE_PROGRAMS, SOL, U64_MAX, TOKEN_2022_PROGRAM } from "./programs.js";
+import { inspectToken2022Mint, type MintResolver } from "./mint.js";
 import type { Policy } from "./policy.js";
-import { checkSimulation, type SimulationEvidence } from "./simulation.js";
+import { checkSimulation, SIMULATION_TTL_MS, type SimulationEvidence } from "./simulation.js";
 import { FirewallState, type HoldItem, type SpendEntry } from "./state.js";
 import { decodeTransaction, parseTransactionInput, PACKET_DATA_SIZE, WireError, type DecodedTransaction } from "./wire.js";
 
@@ -58,6 +59,7 @@ export interface FirewallOptions {
   state?: FirewallState;
   audit?: AuditLog;
   lookupResolver?: LookupTableResolver;
+  mintResolver?: MintResolver;
   clock?: () => number;
 }
 
@@ -81,6 +83,7 @@ interface Outflow {
 }
 
 interface Analysis {
+  mints: Set<string>;
   reject: Reason[];
   hold: Reason[];
   outflows: Outflow[];
@@ -94,6 +97,7 @@ export class Firewall {
   readonly state: FirewallState;
   readonly audit: AuditLog;
   private readonly resolver: LookupTableResolver | undefined;
+  private readonly mintResolver: MintResolver | undefined;
   private readonly clock: () => number;
   private readonly allowedPrograms: Set<string>;
 
@@ -102,6 +106,7 @@ export class Firewall {
     this.state = opts.state ?? new FirewallState();
     this.audit = opts.audit ?? new AuditLog();
     this.resolver = opts.lookupResolver;
+    this.mintResolver = opts.mintResolver;
     this.clock = opts.clock ?? Date.now;
     this.allowedPrograms = new Set([...CORE_PROGRAMS.keys(), ...opts.policy.extraPrograms.keys()]);
   }
@@ -112,7 +117,8 @@ export class Firewall {
     try {
       // Keep the exact bytes evaluated even if the caller reuses its buffer during ALT resolution.
       const tx = typeof req.tx === "string" || req.tx.length > PACKET_DATA_SIZE ? req.tx : Uint8Array.from(req.tx);
-      return await this.evaluateInner({ ...req, tx }, now, dryRun);
+      return await this.evaluateInner({ ...req, tx, ...(req.simulation !== undefined
+        ? { simulation: structuredClone(req.simulation) } : {}) }, now, dryRun);
     } catch (err) {
       // Last line of defence: any unexpected error is a Reject.
       const detail = err instanceof Error ? err.message : String(err);
@@ -147,6 +153,19 @@ export class Firewall {
       return this.finish(now, dryRun, sessionId, "Reject", [{ code: "ALT_UNRESOLVED", detail }], {}, ctx);
     }
 
+    const claimed = (req.intent as { intent?: { recipient?: unknown } } | undefined)?.intent?.recipient;
+    const a = this.analyze(tx, accounts, typeof claimed === "string" && isPubkey(claimed) ? [claimed] : []);
+    for (const mint of a.mints) {
+      if (a.reject.length) break;
+      try {
+        const account = await this.mintResolver?.(mint);
+        if (!account) throw new Error("Missing mint");
+        const risks = inspectToken2022Mint(account);
+        if (risks.length) a.reject.push({ code: "TOKEN_2022_EXTENSION", detail: mint + ": " + risks.join(", ") });
+      } catch {
+        a.reject.push({ code: "TOKEN_2022_UNVERIFIED", detail: "Cannot verify mint " + mint });
+      }
+    }
     // ---- From here on everything is synchronous, so check-then-commit is atomic.
     now = this.clock();
 
@@ -180,12 +199,6 @@ export class Firewall {
       ], {}, ctx);
     }
 
-    // 6. Decode every instruction and extract spend.
-    // The claimed intent recipient is only used to recognise its ATA (a pure derivation);
-    // the intent itself is verified in step 8.
-    const claimed = (req.intent as { intent?: { recipient?: unknown } } | undefined)?.intent?.recipient;
-    const a = this.analyze(tx, accounts, typeof claimed === "string" && isPubkey(claimed) ? [claimed] : []);
-
     // 7. Simulation evidence, when supplied, can only make the verdict stricter.
     //    Opaque programs need BOTH simulation evidence and a human: simulation shows
     //    balance deltas, not state changes (a delegate set inside a protocol, a new
@@ -198,6 +211,7 @@ export class Firewall {
     } else if (req.simulation !== undefined && a.reject.length === 0) {
       const finding = checkSimulation({
         evidence: req.simulation,
+        tx: req.tx, now,
         agent: p.agentWallet,
         allowedPrograms: this.allowedPrograms,
         cappedAssets: new Set(p.caps.keys()),
@@ -303,7 +317,8 @@ export class Firewall {
         const item: HoldItem = {
           id: holdId,
           createdAt: now,
-          expiresAt: Math.min(now + p.holdTtlMs, intent?.expiresAt ?? Infinity),
+          expiresAt: Math.min(now + p.holdTtlMs, intent?.expiresAt ?? Infinity,
+            req.simulation ? req.simulation.simulatedAtMs + SIMULATION_TTL_MS : Infinity),
           sessionId,
           txHash,
           txBase64: Buffer.from(typeof req.tx === "string" ? Buffer.from(req.tx.trim(), "base64") : req.tx).toString("base64"),
@@ -334,7 +349,7 @@ export class Firewall {
   private analyze(tx: DecodedTransaction, accounts: ResolvedAccount[], knownWallets: string[]): Analysis {
     const p = this.policy;
     const agent = p.agentWallet;
-    const out: Analysis = { reject: [], hold: [], outflows: [], spend: new Map(), opaque: [], solOverhead: 0n };
+    const out: Analysis = { mints: new Set(), reject: [], hold: [], outflows: [], spend: new Map(), opaque: [], solOverhead: 0n };
     const add = (asset: string, amount: bigint) => out.spend.set(asset, (out.spend.get(asset) ?? 0n) + amount);
 
     // Pass 1: decode everything.
@@ -420,6 +435,7 @@ export class Firewall {
             reject("FOREIGN_SOURCE", `token source ${act.source} is not the agent's associated token account`);
             break;
           }
+          if (act.program === TOKEN_2022_PROGRAM) out.mints.add(mint);
           add(mint, act.amount);
           const owner = ownerOf(act.destination, mint, act.program);
           out.outflows.push({
@@ -459,12 +475,14 @@ export class Firewall {
           // An allowance is spend the delegate can take at any time: count it in full,
           // so several approvals sum toward perTx/hourly/daily, reserve headroom while
           // held, are recorded on human approval, and are visible to intent binding.
+          if (act.program === TOKEN_2022_PROGRAM) out.mints.add(mint!);
           add(mint!, act.amount);
           out.outflows.push({ kind: "approve", asset: mint!, amount: act.amount, recipient: act.delegate, recipientResolved: true, instruction: i });
           out.hold.push({ code: "HOLD_APPROVE", detail: `delegate ${act.delegate} for ${act.amount} needs a human`, instruction: i });
           break;
         }
         case "ata_create":
+          if (act.tokenProgram === TOKEN_2022_PROGRAM) out.mints.add(act.mint);
           nonBudget++;
           if (associatedTokenAddress(act.owner, act.mint, act.tokenProgram) !== act.ata) {
             reject("MALFORMED_INSTRUCTION", "ATA create address does not match owner/mint derivation");

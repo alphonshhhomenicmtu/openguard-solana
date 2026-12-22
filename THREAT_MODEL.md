@@ -49,12 +49,15 @@ An LLM agent that has been prompt-injected (through a web page, token metadata, 
 | T22 | Opaque program changes state without moving balances | No simulation: reject. With simulation: always a human, even at zero delta | `R1 P1-c` suite |
 | T23 | Spoof the clock to escape rolling windows | No time field on requests; clock only from `FirewallOptions.clock` | `ignores a caller-supplied now` |
 | T24 | Policy tightened while a hold waits | `approveHold` re-checks per-tx, hourly and daily caps under current policy | `approveHold re-checks perTx` |
+| T25 | Swapped or stale simulation | Full wire digest and 30-second deadline through hold approval | `pre-sign binding` |
+| T26 | Unresponsive or inconsistent RPC providers | Per-endpoint deadline and configurable matching votes | `ordered RPC transport` |
 
 ## Out of scope for M1
 
 - **Compromised signer or host.** If the attacker has the key or root on the box, the firewall is bypassed.
 - **Opaque programs.** Swap routers and other undecoded programs are only cleared with simulation evidence and a human; without evidence they are rejected. The firewall can measure what leaves but not where it goes, and it cannot see state changes that move no balance.
-- **Token-2022 extensions.** Transfer fees, hooks, confidential transfers and other extensions are rejected rather than modelled. M2 will decode the common ones.
+- **Forged evidence.** The collector, clock, mint resolver and configured RPC quorum are trusted. SHA-256 binds the transaction bytes but cannot authenticate a provider or prevent chain state changes after simulation.
+- **Token-2022 execution.** The seven mint checks in SPEC.md apply to decoded transfers, approvals and ATA creation. They cannot predict arbitrary CPI behavior.
 - **Multi-process state.** The JSON store is safe for a single process. Running several firewall processes on one state directory can lose updates. M2 adds SQLite/Redis stores with locking.
 - **Fees inside caps.** Base and priority fees are bounded per tx but not counted against SOL caps.
 - **Denial of service.** An attacker who can call the firewall can fill the hold queue or trip retry-storm limits for its own session. That fails safe (nothing is approved) but can block legitimate work in that session.

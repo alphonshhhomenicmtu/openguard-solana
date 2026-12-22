@@ -97,6 +97,8 @@ Fields (exactly these, no others): `version`, `kind`, `cluster`, `agent`, `sessi
 
 ```ts
 interface SimulationEvidence {
+  transactionDigest: string;          // lowercase SHA-256 hex over the entire wire transaction
+  simulatedAtMs: number;              // trusted collector start time, Unix milliseconds
   err: unknown;                       // null on success
   lamports?: { pre: string; post: string };      // agent wallet
   tokenBalances: { account; mint; owner; postOwner?; pre; post }[];
@@ -106,6 +108,8 @@ interface SimulationEvidence {
 
 `collectSimulationEvidence()` builds this from `getMultipleAccounts` (pre-state) and `simulateTransaction` with `innerInstructions: true` and `accounts` (post-state). Rules:
 
+- Missing or mismatched digest triggers `SIM_TX_MISMATCH`. Replay checks still use the message hash.
+- Missing, invalid, future or 30-second-old timestamps trigger `SIM_STALE`. The same deadline limits human review.
 - `err != null`: `SIM_FAILED`.
 - Any invoked program outside core + `extraPrograms`: `CPI_UNLISTED_PROGRAM`.
 - An agent-owned token account whose post owner differs: `SIM_AUTHORITY_CHANGE`.
@@ -114,6 +118,20 @@ interface SimulationEvidence {
 - For fully decoded transactions, observed outflow above decoded outflow: `SIM_HIDDEN_OUTFLOW`.
 
 The effective spend per asset is the larger of decoded and observed.
+
+### Token-2022 mint policy
+
+The configured mint resolver must return a Token-2022-owned initialized mint for each transfer, approval and associated account creation. Missing data, malformed TLV records, duplicate types and unknown extensions trigger `TOKEN_2022_UNVERIFIED`. Active risks trigger `TOKEN_2022_EXTENSION`.
+
+| Extension | Condition for acceptance |
+| --- | --- |
+| PermanentDelegate | No delegate |
+| TransferHook | No authority or hook program |
+| NonTransferable | Absent |
+| TransferFeeConfig | Both authorities cleared and both basis-point rates zero |
+| DefaultAccountState | Initialized |
+| ConfidentialTransferMint | Absent |
+| MintCloseAuthority | No authority |
 
 ## 8. Caps
 

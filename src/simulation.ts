@@ -7,6 +7,14 @@
 // program outside the allowlist.
 
 import { encodeBase58 } from "./base58.js";
+import { createHash } from "node:crypto";
+import { canonicalize } from "./jcs.js";
+import { parseTransactionInput } from "./wire.js";
+import type { MintResolver } from "./mint.js";
+
+export function transactionDigest(tx: Uint8Array | string): string {
+  return createHash("sha256").update(typeof tx === "string" ? Buffer.from(tx, "base64") : tx).digest("hex");
+}
 import type { ResolvedAccount } from "./alt.js";
 import { LookupError, parseLookupTableAccount, type LookupTableResolver, type LookupTableState } from "./alt.js";
 import { SOL, TOKEN_2022_PROGRAM, TOKEN_PROGRAM } from "./programs.js";
@@ -22,7 +30,11 @@ export interface TokenBalanceDelta {
   post: string;
 }
 
+export const SIMULATION_TTL_MS = 30_000;
+
 export interface SimulationEvidence {
+  transactionDigest: string;
+  simulatedAtMs: number;
   /** null when the simulation succeeded. */
   err: unknown;
   /** Agent wallet lamports before and after. */
@@ -37,6 +49,8 @@ export type SimulationFinding =
   | { ok: false; code: SimulationCode; detail: string };
 
 export type SimulationCode =
+  | "SIM_TX_MISMATCH"
+  | "SIM_STALE"
   | "SIM_FAILED"
   | "SIM_MALFORMED"
   | "CPI_UNLISTED_PROGRAM"
@@ -51,6 +65,8 @@ function big(v: unknown): bigint | undefined {
 }
 
 export interface SimulationCheckInput {
+  tx: Uint8Array | string;
+  now: number;
   evidence: SimulationEvidence;
   agent: string;
   allowedPrograms: ReadonlySet<string>;
@@ -67,6 +83,13 @@ export function checkSimulation(input: SimulationCheckInput): SimulationFinding 
   const { evidence: ev, agent } = input;
   if (typeof ev !== "object" || ev === null || !Array.isArray(ev.tokenBalances) || !Array.isArray(ev.invokedPrograms)) {
     return { ok: false, code: "SIM_MALFORMED", detail: "simulation evidence is missing required fields" };
+  }
+  if (ev.transactionDigest !== transactionDigest(input.tx)) {
+    return { ok: false, code: "SIM_TX_MISMATCH", detail: "Expected SHA-256 of the full serialized transaction" };
+  }
+  if (!Number.isSafeInteger(input.now) || !Number.isSafeInteger(ev.simulatedAtMs) ||
+      ev.simulatedAtMs > input.now || input.now - ev.simulatedAtMs >= SIMULATION_TTL_MS) {
+    return { ok: false, code: "SIM_STALE", detail: "Simulation outside the 30-second freshness window" };
   }
   if (ev.err !== null) return { ok: false, code: "SIM_FAILED", detail: `simulation failed: ${JSON.stringify(ev.err)}` };
 
@@ -126,7 +149,7 @@ export function checkSimulation(input: SimulationCheckInput): SimulationFinding 
 
 // ---------------------------------------------------------------- RPC helpers
 
-export type FetchLike = (url: string, init: { method: string; headers: Record<string, string>; body: string }) => Promise<{
+export type FetchLike = (url: string, init: { signal: AbortSignal; method: string; headers: Record<string, string>; body: string }) => Promise<{
   ok: boolean;
   status: number;
   json(): Promise<unknown>;
@@ -134,19 +157,66 @@ export type FetchLike = (url: string, init: { method: string; headers: Record<st
 
 export class SolanaRpc {
   private id = 0;
+  private readonly urls: string[];
+  private readonly timeoutMs: number;
+  private readonly quorum: number;
   constructor(
-    private readonly url: string,
+    url: string | readonly string[],
     private readonly fetchImpl: FetchLike = globalThis.fetch as unknown as FetchLike,
-  ) {}
+    options: { timeoutMs?: number; quorum?: number } = {},
+  ) {
+    this.urls = (typeof url === "string" ? [url] : [...url]).map(s => s.trim());
+    this.timeoutMs = options.timeoutMs ?? 5000;
+    this.quorum = options.quorum ?? 1;
+    const unique = new Set(this.urls.map(s => URL.canParse(s) ? new URL(s).href.split("#")[0] : s));
+    if (unique.size !== this.urls.length || this.urls.includes("") ||
+        !Number.isInteger(this.quorum) || this.quorum < 1 || this.quorum > this.urls.length ||
+        !Number.isInteger(this.timeoutMs) || this.timeoutMs < 1 || this.timeoutMs > 2147483647) {
+      throw new Error("Invalid RPC endpoints, quorum or timeout");
+    }
+  }
 
   async call<T>(method: string, params: unknown[]): Promise<T> {
-    const res = await this.fetchImpl(this.url, {
+    const id = ++this.id;
+    const body = JSON.stringify({ jsonrpc: "2.0", id, method, params });
+    const votes = new Map<string, number>();
+    let failure: unknown;
+    for (const url of this.urls) {
+      const controller = new AbortController();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const deadline = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error("RPC timeout"));
+            controller.abort();
+          }, this.timeoutMs);
+        });
+        const result = await Promise.race([this.request<T>(url, method, body, id, controller.signal), deadline]);
+        if (this.quorum === 1) return result;
+        const key = canonicalize(result);
+        const count = (votes.get(key) ?? 0) + 1;
+        if (count >= this.quorum) return result;
+        votes.set(key, count);
+      } catch (error) {
+        failure = error;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    if (this.urls.length === 1) throw failure;
+    throw new Error("RPC quorum unavailable");
+  }
+
+  private async request<T>(url: string, method: string, payload: string, id: number, signal: AbortSignal): Promise<T> {
+    const res = await this.fetchImpl(url, {
+      signal,
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: ++this.id, method, params }),
+      body: payload,
     });
     if (!res.ok) throw new Error(`RPC ${method} failed with HTTP ${res.status}`);
-    const body = (await res.json()) as { result?: T; error?: { message?: string } };
+    const body = (await res.json()) as { jsonrpc: string; id: number; result?: T; error?: { message?: string } };
+    if (body.jsonrpc !== "2.0" || body.id !== id) throw new Error("Invalid RPC response envelope");
     if (body.error) throw new Error(`RPC ${method} error: ${body.error.message ?? "unknown"}`);
     if (body.result === undefined) throw new Error(`RPC ${method} returned no result`);
     return body.result;
@@ -157,6 +227,17 @@ interface RpcAccount {
   data: [string, string];
   owner: string;
   lamports: number;
+}
+
+export function rpcMintResolver(rpc: SolanaRpc): MintResolver {
+  return async mint => {
+    const { value } = await rpc.call<{ value: RpcAccount | null }>("getAccountInfo",
+      [mint, { encoding: "base64", commitment: "confirmed" }]);
+    if (!value || value.data[1] !== "base64") return undefined;
+    const data = Buffer.from(value.data[0], "base64");
+    if (data.toString("base64") !== value.data[0]) throw new Error("Invalid mint encoding");
+    return { owner: value.owner, data };
+  };
 }
 
 /** Lookup-table resolver backed by getAccountInfo. */
@@ -202,6 +283,8 @@ export async function collectSimulationEvidence(
   agent: string,
   accounts: readonly ResolvedAccount[],
 ): Promise<SimulationEvidence> {
+  parseTransactionInput(txBase64);
+  const binding = { transactionDigest: transactionDigest(txBase64), simulatedAtMs: Date.now() };
   const watched = [agent, ...accounts.filter((a) => a.writable && a.address !== agent).map((a) => a.address)];
   const pre = await rpc.call<{ value: (RpcAccount | null)[] }>("getMultipleAccounts", [
     watched,
@@ -229,7 +312,7 @@ export async function collectSimulationEvidence(
       !Array.isArray(v.accounts) || v.accounts.length !== watched.length)) {
     throw new Error("RPC returned incomplete account snapshots");
   }
-  if (v.err !== null) return { err: v.err, tokenBalances: [], invokedPrograms: [] };
+  if (v.err !== null) return { ...binding, err: v.err, tokenBalances: [], invokedPrograms: [] };
   const invoked = new Set<string>();
   for (const group of v.innerInstructions ?? []) {
     for (const ix of group.instructions) {
@@ -258,7 +341,7 @@ export async function collectSimulationEvidence(
 
   const agentPre = pre.value[0];
   const agentPost = postAccounts[0];
-  const evidence: SimulationEvidence = { err: v.err, tokenBalances, invokedPrograms: [...invoked] };
+  const evidence: SimulationEvidence = { ...binding, err: v.err, tokenBalances, invokedPrograms: [...invoked] };
   const balance = (account: RpcAccount | null | undefined): string => {
     if (account === null) return "0";
     if (!account || !Number.isSafeInteger(account.lamports) || account.lamports < 0) {

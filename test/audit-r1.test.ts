@@ -21,7 +21,7 @@ import {
 } from "@solana/spl-token";
 import { Firewall, type Decision, type EvaluateRequest } from "../src/firewall.js";
 import { AuditLog } from "../src/audit.js";
-import type { SimulationEvidence } from "../src/simulation.js";
+import { transactionDigest, type SimulationEvidence } from "../src/simulation.js";
 import {
   AGENT,
   ALICE,
@@ -123,6 +123,7 @@ describe("R1 P1-a: ata_create rent for someone else's ATA is SOL spend", () => {
 
   it("agrees with simulation: real rent leaving the wallet is not flagged as hidden outflow", async () => {
     const sim: SimulationEvidence = {
+      simulatedAtMs: T0, transactionDigest: transactionDigest(legacyTx([createAta(ALICE), usdc(ALICE, 1_000_000n)])),
       err: null,
       lamports: { pre: "5000000000", post: String(5_000_000_000 - 5_000 - 2_039_280) },
       tokenBalances: [{ account: ata(AGENT).toBase58(), mint: USDC.toBase58(), owner: AGENT.toBase58(), pre: "100000000", post: "99000000" }],
@@ -183,6 +184,7 @@ describe("R1 P1-b: spl_approve allowances count as spend", () => {
 describe("R1 P1-c: opaque programs need simulation and a human", () => {
   const routerTx = () => v0Tx([opaque(ROUTER, [AGENT, ata(AGENT)])]);
   const zeroDelta: SimulationEvidence = {
+    simulatedAtMs: T0, transactionDigest: transactionDigest(routerTx()),
     err: null,
     lamports: { pre: "5000000000", post: "5000000000" },
     tokenBalances: [{ account: ata(AGENT).toBase58(), mint: USDC.toBase58(), owner: AGENT.toBase58(), pre: "5", post: "5" }],
@@ -201,7 +203,7 @@ describe("R1 P1-c: opaque programs need simulation and a human", () => {
 
   it("holds an opaque program next to a decoded transfer even when simulation matches", async () => {
     const tx = v0Tx([send(ALICE, 1000), opaque(ROUTER, [AGENT, ata(AGENT)])]);
-    const d = await firewall().evaluate({ tx, sessionId: "s", simulation: zeroDelta });
+    const d = await firewall().evaluate({ tx, sessionId: "s", simulation: { ...zeroDelta, transactionDigest: transactionDigest(tx) } });
     expect(d.verdict).toBe("HoldForHuman");
     expect(codes(d)).toContain("HOLD_OPAQUE_PROGRAM");
   });
@@ -235,6 +237,11 @@ describe("R1 operational fixes", () => {
 });
 
 /** Exploit corpus: each entry is a full scenario (policy + request). None may AutoApprove. */
+const opaquePayment = v0Tx([opaque(ROUTER, [AGENT, ata(AGENT)])]);
+const hiddenDelegate = v0Tx([new TransactionInstruction({
+  programId: ROUTER, keys: [{ pubkey: AGENT, isSigner: true, isWritable: true }], data: Buffer.from("set_delegate"),
+})]);
+
 const EXPLOITS: [string, () => Promise<Decision>][] = [
   ["ATA rent: attacker ATA with allowlist", () =>
     firewall({ recipientAllowlist: [ALICE.toBase58()] }).evaluate({ tx: legacyTx([createAta(MALLORY)]), sessionId: "s" })],
@@ -261,18 +268,18 @@ const EXPLOITS: [string, () => Promise<Decision>][] = [
       sessionId: "sess-1",
       intent: signIntent(orchestrator, makeIntent()),
     })],
-  ["opaque: no simulation", () => firewall().evaluate({ tx: v0Tx([opaque(ROUTER, [AGENT, ata(AGENT)])]), sessionId: "s" })],
+  ["opaque: no simulation", () => firewall().evaluate({ tx: opaquePayment, sessionId: "s" })],
   ["opaque: zero-delta simulation", () =>
     firewall().evaluate({
-      tx: v0Tx([opaque(ROUTER, [AGENT, ata(AGENT)])]),
+      tx: opaquePayment,
       sessionId: "s",
-      simulation: { err: null, lamports: { pre: "1", post: "1" }, tokenBalances: [], invokedPrograms: [] },
+      simulation: { simulatedAtMs: T0, transactionDigest: transactionDigest(opaquePayment), err: null, lamports: { pre: "1", post: "1" }, tokenBalances: [], invokedPrograms: [] },
     })],
   ["opaque: zero-delta simulation hiding a state-only instruction", () =>
     firewall().evaluate({
-      tx: v0Tx([new TransactionInstruction({ programId: ROUTER, keys: [{ pubkey: AGENT, isSigner: true, isWritable: true }], data: Buffer.from("set_delegate") })]),
+      tx: hiddenDelegate,
       sessionId: "s",
-      simulation: { err: null, tokenBalances: [], invokedPrograms: [] },
+      simulation: { simulatedAtMs: T0, transactionDigest: transactionDigest(hiddenDelegate), err: null, tokenBalances: [], invokedPrograms: [] },
     })],
 ];
 

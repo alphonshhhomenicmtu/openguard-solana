@@ -20,7 +20,7 @@ import { decodeInstruction } from "../decoders/index.js";
 import { Firewall } from "../firewall.js";
 import { OpenGuardMcpServer } from "../mcp/server.js";
 import { parsePolicy } from "../policy.js";
-import { RpcLookupResolver, SolanaRpc } from "../simulation.js";
+import { RpcLookupResolver, SolanaRpc, rpcMintResolver } from "../simulation.js";
 import { FileStore, FirewallState, MemoryStore } from "../state.js";
 import { parseTransactionInput } from "../wire.js";
 
@@ -50,7 +50,11 @@ function build(values: Record<string, string | boolean | undefined>): Firewall {
   const state = new FirewallState(dir ? new FileStore(join(dir, "state.json")) : new MemoryStore());
   const audit = new AuditLog(dir ? join(dir, "audit.jsonl") : undefined);
   const opts: ConstructorParameters<typeof Firewall>[0] = { policy, state, audit };
-  if (typeof values.rpc === "string") opts.lookupResolver = new RpcLookupResolver(new SolanaRpc(values.rpc));
+  if (typeof values.rpc === "string") {
+    const rpc = new SolanaRpc(values.rpc);
+    opts.lookupResolver = new RpcLookupResolver(rpc);
+    opts.mintResolver = rpcMintResolver(rpc);
+  }
   return new Firewall(opts);
 }
 

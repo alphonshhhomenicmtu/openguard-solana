@@ -63,13 +63,15 @@ node dist/cli/main.js audit verify --state .openguard
 ## Library use
 
 ```ts
-import { Firewall, parsePolicy, FirewallState, FileStore, AuditLog, RpcLookupResolver, SolanaRpc } from "@openguard-solana/sdk";
+import { Firewall, parsePolicy, FirewallState, FileStore, AuditLog, RpcLookupResolver, SolanaRpc, rpcMintResolver } from "@openguard-solana/sdk";
 
+const rpc = new SolanaRpc("https://api.devnet.solana.com");
 const fw = new Firewall({
   policy: parsePolicy(JSON.parse(policyJson)),
   state: new FirewallState(new FileStore(".openguard/state.json")),
   audit: new AuditLog(".openguard/audit.jsonl"),
-  lookupResolver: new RpcLookupResolver(new SolanaRpc("https://api.devnet.solana.com")),
+  lookupResolver: new RpcLookupResolver(rpc),
+  mintResolver: rpcMintResolver(rpc),
 });
 
 const decision = await fw.evaluate({ tx: txBase64, sessionId: "agent-42", intent: signedIntent });
@@ -255,13 +257,19 @@ Run `npm test` to discover only the project's `test/` directory. The nine suites
 
 The original 15 cases require rejection. The nine R1 cases require six rejections and three human reviews. The M1 matrix adds 28 permitted transactions and 12 expected rejections across legacy and v0 messages. These results describe the fixtures only.
 
+## Pre-sign checks
+
+Use `collectSimulationEvidence` in a trusted process with the policy wallet and the resolved accounts of the exact transaction. Pass its result as `simulation` to `evaluate`. The firewall compares SHA-256 over all wire bytes, including signature slots, and expires evidence and related holds after 30 seconds. The digest detects mismatched transactions. Anyone who can fabricate evidence can also compute a digest, so keep untrusted clients away from the evidence input.
+
+For ordered failover, pass `new SolanaRpc([primary, backup, third], fetch, { timeoutMs: 2000, quorum: 2 })`. Each endpoint gets one attempt. Two canonical JSON results must match, including context slots. Use independent providers. Different slots can prevent agreement. Defaults are 5 seconds per endpoint and one vote.
+
 ## What is not done yet
 
 Honest list, so nobody mistakes the preview for the finished product:
 
 - **Not audited.** Do not put real funds behind it yet.
 - **No live network runs.** RPC helpers are tested against a mocked transport only. Devnet and mainnet-beta verification bundles are Milestone 2.
-- **Token-2022 extensions** (transfer fees, transfer hooks, confidential transfers) are rejected rather than understood.
+- **Token-2022** mint inspection covers transfers, approvals and ATA creation. Unknown extensions and missing mint data block these operations. The CLI uses `--rpc` for mint reads. See SPEC.md for the seven extension policies.
 - **Multisig token authorities** are rejected.
 - **Opaque programs** such as swap routers can only be cleared through simulation evidence plus a human, because M1 cannot see where their funds go.
 - **Persistence** is a single JSON file with atomic rename. It is safe for one process. SQLite/Redis stores with cross-process locking are Milestone 2.
