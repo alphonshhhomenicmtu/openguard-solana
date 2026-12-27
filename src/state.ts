@@ -89,6 +89,16 @@ export class FirewallState {
   constructor(private readonly store: StateStore = new MemoryStore()) {
     const s = store.load();
     if (!s) return;
+    if (
+      typeof s !== "object" || Array.isArray(s) ||
+      !Array.isArray(s.spends) || !Array.isArray(s.holds) ||
+      typeof s.consumedTx !== "object" || s.consumedTx === null || Array.isArray(s.consumedTx) ||
+      typeof s.attempts !== "object" || s.attempts === null || Array.isArray(s.attempts) ||
+      typeof s.nonces !== "object" || s.nonces === null || Array.isArray(s.nonces) ||
+      typeof s.revoked !== "object" || s.revoked === null || Array.isArray(s.revoked)
+    ) {
+      throw new Error("corrupt state snapshot");
+    }
     this.spends = s.spends.map((e) => ({ ...e, amount: BigInt(e.amount) }));
     this.consumedTx = new Map(Object.entries(s.consumedTx));
     this.attempts = new Map(Object.entries(s.attempts));
@@ -201,7 +211,9 @@ export class FirewallState {
   pendingHoldSpend(asset: string, now: number): bigint {
     let total = 0n;
     for (const h of this.listHolds(now)) {
-      if (h.status === "pending" && h.spend[asset] !== undefined) total += BigInt(h.spend[asset]);
+      if (h.status === "pending" && Object.prototype.hasOwnProperty.call(h.spend, asset) && h.spend[asset] !== undefined) {
+        total += BigInt(h.spend[asset]!);
+      }
     }
     return total;
   }

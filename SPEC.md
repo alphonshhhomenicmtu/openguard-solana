@@ -24,19 +24,21 @@ Any exception inside `evaluate()` produces `Reject` with code `INTERNAL_ERROR`.
 
 1. **Session.** A non-empty `sessionId` is required (`SESSION_REQUIRED`).
 2. **Decode.** Strict wire decode (section 4). Failure: `MALFORMED_TX`.
-3. **Resolve accounts.** Static keys, then every lookup's writable keys, then every lookup's read-only keys, in the runtime's order. Failure: `ALT_UNRESOLVED`.
-4. **Retry storm.** Attempts are counted per `sessionId` + (idempotency key or tx hash) inside `replayWindowMs`. Above `maxAttemptsPerWindow`: `RETRY_STORM`.
-5. **Replay.** A tx hash or idempotency key that was already approved or held: `REPLAY`.
-6. **Revocation.** Revoked session: `SESSION_REVOKED`.
-7. **Signer check.** `agentWallet` must be a required signer: `AGENT_NOT_SIGNER`.
-8. **Instruction analysis** (section 5).
-9. **Simulation** (section 7), if evidence is supplied and nothing was rejected yet.
-10. **Intent** (section 6), if supplied or required.
-11. **Recipient allowlist.** If configured and no valid intent is present, every outflow recipient must be listed. Otherwise `HOLD_RECIPIENT` or `UNKNOWN_RECIPIENT` depending on `unknownRecipient`.
-12. **Caps** (section 8).
-13. **Verdict.** Any reject reason wins. Otherwise any hold reason gives `HoldForHuman`. Otherwise `AutoApprove`.
+3. **Local pre-RPC gates (zero outbound RPC calls).**
+   - **Retry storm.** Attempts are counted per `sessionId` + (idempotency key or tx hash) inside `replayWindowMs`. Above `maxAttemptsPerWindow`: `RETRY_STORM`.
+   - **Replay.** A tx hash or idempotency key that was already approved or held: `REPLAY`.
+   - **Revocation.** Revoked session: `SESSION_REVOKED`.
+   - **Signer check.** `agentWallet` must be a required static signer (`staticAccountKeys[0..numRequiredSignatures)`): `AGENT_NOT_SIGNER`.
+4. **Resolve accounts.** Static keys, then every lookup's writable keys, then every lookup's read-only keys, in the runtime's order. Failure: `ALT_UNRESOLVED`.
+5. **Instruction analysis & Token-2022 mint inspection** (section 5 & section 7). Failure: `TOKEN_2022_EXTENSION` / `TOKEN_2022_UNVERIFIED`.
+6. **Post-await atomic re-check.** Re-verify `REPLAY` and `SESSION_REVOKED` synchronously after async RPC resolution before checking caps/committing state.
+7. **Simulation** (section 7), if evidence is supplied and nothing was rejected yet.
+8. **Intent** (section 6), if supplied or required.
+9. **Recipient allowlist.** If configured and no valid intent is present, every outflow recipient must be listed. Otherwise `HOLD_RECIPIENT` or `UNKNOWN_RECIPIENT` depending on `unknownRecipient`.
+10. **Caps** (section 8).
+11. **Verdict.** Any reject reason wins. Otherwise any hold reason gives `HoldForHuman`. Otherwise `AutoApprove`.
 
-Steps 4 to 13 run synchronously after the only `await` (lookup resolution), so concurrent calls cannot interleave between the cap check and the ledger write.
+Steps 6 to 11 run synchronously after all `await`s (ALT and mint resolution), so concurrent calls cannot interleave between the replay/revocation/cap checks and the ledger write.
 
 `txHash` is the lowercase hex SHA-256 of the serialized message bytes (what the signer signs), not of the full transaction.
 
@@ -70,7 +72,7 @@ Every decoder requires the exact data length and account count for the layout. A
 
 **Approvals.** `amount == u64::MAX` is always `UNLIMITED_APPROVE`. The owner must be the agent, the delegate must be in `approvalDelegates`, the mint must be capped, and the amount must not exceed `perTx`. A valid approval is always `HOLD_APPROVE`. The approved amount counts as spend of that mint in full: several approvals in one transaction are summed against `perTx`, the amount is checked against the rolling caps and reserves headroom while held, it is recorded on human approval, and the delegate is an outflow recipient for intent binding. The recipient allowlist does not apply to delegates; `approvalDelegates` is their allowlist.
 
-**ATA rent.** When the agent pays for an ATA it owns, the rent is overhead (the agent can reclaim it). When the agent pays for an ATA owned by anyone else, the 2,100,000-lamport rent allowance is SOL spend and an outflow to the ATA owner, so it is subject to SOL caps, the recipient allowlist and intent binding. A signed intent covers rent for the intent recipient's ATA of the intent mint.
+**ATA rent.** When the agent pays for an ATA it owns, the rent is overhead (the agent can reclaim it), deduplicated per unique ATA address and zeroed for `CreateIdempotent` when an opaque program is present. When the agent pays for an ATA owned by anyone else, the 2,100,000-lamport rent allowance is deduplicated per unique ATA address and counted as SOL spend and an outflow to the ATA owner, so it is subject to SOL caps, the recipient allowlist and intent binding. A signed intent covers rent for the intent recipient's ATA of the intent mint, except that `CreateIdempotent` paired with an opaque program never grants a rent credit (since a 0-lamport no-op could otherwise mask opaque SOL drain).
 
 **Unknown programs.** A program outside the core set and `extraPrograms` is `UNKNOWN_PROGRAM`. A program in `extraPrograms` is "opaque". Without simulation evidence it is `OPAQUE_REQUIRES_SIMULATION` (reject). With evidence it is always held (`HOLD_OPAQUE_PROGRAM`), even when simulation shows no balance change, because a state-only CPI (a protocol delegate, a withdraw authority) moves nothing yet. Observed outflow counts against caps.
 
@@ -108,14 +110,16 @@ interface SimulationEvidence {
 
 `collectSimulationEvidence()` builds this from `getMultipleAccounts` (pre-state) and `simulateTransaction` with `innerInstructions: true` and `accounts` (post-state). Rules:
 
+- Malformed evidence (missing/invalid fields, duplicate `tokenBalances` accounts, opaque simulation missing `lamports`, invalid decimal strings): `SIM_MALFORMED`.
 - Missing or mismatched digest triggers `SIM_TX_MISMATCH`. Replay checks still use the message hash.
 - Missing, invalid, future or 30-second-old timestamps trigger `SIM_STALE`. The same deadline limits human review.
 - `err != null`: `SIM_FAILED`.
 - Any invoked program outside core + `extraPrograms`: `CPI_UNLISTED_PROGRAM`.
-- An agent-owned token account whose post owner differs: `SIM_AUTHORITY_CHANGE`.
+- Any CPI authority hijack on an agent account — agent wallet `agentOwner` change, agent token account `postOwner` change, `closed`, new `postCloseAuthority`, or any `postDelegate` / increased `postDelegatedAmount` not matching a decoded `spl_approve` bound to the exact `(sourceTokenAccount, delegate, <= amount)` (or `u64::MAX`): `SIM_AUTHORITY_CHANGE`.
 - Outflow of an uncapped mint: `SIM_UNCAPPED_ASSET`.
-- SOL outflow is measured net of base fee, priority fee, and 2,100,000 lamports per agent-owned ATA the agent pays rent for. Rent for other owners' ATAs is decoded SOL spend (section 5), not overhead.
+- SOL outflow is measured net of base fee, priority fee, and 2,100,000 lamports per unique agent-owned ATA the agent pays rent for (zeroed for `CreateIdempotent` when paired with an opaque program). Rent for other owners' ATAs is deduplicated decoded SOL spend (section 5), not overhead.
 - For fully decoded transactions, observed outflow above decoded outflow: `SIM_HIDDEN_OUTFLOW`.
+- Single-endpoint `SolanaRpc` transport errors redact endpoint credentials, query parameters, path tokens, and `Bearer` tokens before rethrowing.
 
 The effective spend per asset is the larger of decoded and observed.
 

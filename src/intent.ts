@@ -9,6 +9,7 @@
 import { createHash, createPublicKey, verify as edVerify } from "node:crypto";
 import { decodeBase58, decodePubkey, isPubkey } from "./base58.js";
 import { canonicalize } from "./jcs.js";
+import { isOnCurve } from "./pda.js";
 import { SOL, U64_MAX } from "./programs.js";
 
 export const INTENT_VERSION = "OPENGUARD_SOL_INTENT_v1";
@@ -135,12 +136,39 @@ export function intentHash(intent: SolIntent): string {
 }
 
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
+const ED25519_L = (1n << 252n) + 27742317777372353535851937790883648493n;
+// All 8 Ed25519 small-order torsion points (order 1, 2, 4, 8) in canonical 32-byte LE encoding.
+const ED25519_SMALL_ORDER = new Set([
+  "0100000000000000000000000000000000000000000000000000000000000000",
+  "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+  "0000000000000000000000000000000000000000000000000000000000000000",
+  "0000000000000000000000000000000000000000000000000000000000000080",
+  "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+  "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+  "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+  "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+]);
+
+function isStrictEd25519Point(bytes: Uint8Array): boolean {
+  if (!isOnCurve(bytes)) return false;
+  return !ED25519_SMALL_ORDER.has(Buffer.from(bytes).toString("hex"));
+}
+
+function leBytesToBigInt(bytes: Uint8Array): bigint {
+  let n = 0n;
+  for (let i = bytes.length - 1; i >= 0; i--) n = (n << 8n) | BigInt(bytes[i]!);
+  return n;
+}
 
 export function verifyEd25519(publicKey: string, message: Uint8Array, signature: string): boolean {
   try {
     const raw = decodePubkey(publicKey);
     const sig = decodeBase58(signature);
     if (sig.length !== 64) return false;
+    // Strict RFC 8032 + torsion-free check: OpenSSL accepts forged (R=id, S=0) on small-order keys.
+    if (!isStrictEd25519Point(raw)) return false;
+    if (!isStrictEd25519Point(sig.subarray(0, 32))) return false;
+    if (leBytesToBigInt(sig.subarray(32, 64)) >= ED25519_L) return false;
     const key = createPublicKey({ key: Buffer.concat([ED25519_SPKI_PREFIX, raw]), format: "der", type: "spki" });
     return edVerify(null, message, key, sig);
   } catch {
@@ -159,10 +187,18 @@ export interface IntentCheckOptions {
   lastNonce: bigint | undefined;
 }
 
+const ENVELOPE_KEYS = ["intent", "signature", "signer"];
+
 /** Verify signature, trust, time bounds, binding to agent/session, and nonce. */
 export function verifySignedIntent(signed: unknown, opts: IntentCheckOptions): SolIntent {
-  if (typeof signed !== "object" || signed === null) throw new IntentError("INTENT_SCHEMA", "signed intent missing");
+  if (typeof signed !== "object" || signed === null || Array.isArray(signed)) {
+    throw new IntentError("INTENT_SCHEMA", "signed intent missing");
+  }
   const s = signed as Record<string, unknown>;
+  const envKeys = Object.keys(s).sort();
+  if (envKeys.join(",") !== ENVELOPE_KEYS.join(",")) {
+    throw new IntentError("INTENT_SCHEMA", `signed intent fields must be exactly: ${ENVELOPE_KEYS.join(", ")}`);
+  }
   if (typeof s.signer !== "string" || typeof s.signature !== "string") {
     throw new IntentError("INTENT_SCHEMA", "signer and signature are required");
   }

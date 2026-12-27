@@ -279,7 +279,7 @@ const EXPLOITS: [string, () => Promise<Decision>][] = [
     firewall().evaluate({
       tx: hiddenDelegate,
       sessionId: "s",
-      simulation: { simulatedAtMs: T0, transactionDigest: transactionDigest(hiddenDelegate), err: null, tokenBalances: [], invokedPrograms: [] },
+      simulation: { simulatedAtMs: T0, transactionDigest: transactionDigest(hiddenDelegate), err: null, lamports: { pre: "1", post: "1" }, tokenBalances: [], invokedPrograms: [] },
     })],
 ];
 

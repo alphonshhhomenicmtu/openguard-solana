@@ -228,6 +228,7 @@ export function decodeToken(ix: InstructionView): Action {
     case 4:
     case 13: {
       const checked = tag === 13;
+      const expectedAccounts = checked ? 4 : 3;
       if (ix.data.length !== (checked ? 10 : 9)) {
         return blocked(p, "MALFORMED_INSTRUCTION", `${name} data has the wrong length`);
       }
@@ -239,6 +240,9 @@ export function decodeToken(ix: InstructionView): Action {
       if (!source || !delegate || !owner || (checked && !mint)) {
         return blocked(p, "MALFORMED_INSTRUCTION", `${name} is missing accounts`);
       }
+      if (ix.accounts.length !== expectedAccounts) {
+        return blocked(p, "TOKEN_INSTRUCTION_NOT_ALLOWED", `${name} with extra accounts (multisig) is not supported`);
+      }
       return { kind: "spl_approve", program: p, source, delegate, owner, mint, amount };
     }
     case 5: {
@@ -246,11 +250,16 @@ export function decodeToken(ix: InstructionView): Action {
       if (ix.data.length !== 1 || !source || !owner) {
         return blocked(p, "MALFORMED_INSTRUCTION", "Revoke is malformed");
       }
+      if (ix.accounts.length !== 2) {
+        return blocked(p, "TOKEN_INSTRUCTION_NOT_ALLOWED", "Revoke with extra accounts (multisig) is not supported");
+      }
       return { kind: "spl_revoke", program: p, source, owner };
     }
     case 17: {
       const account = key(ix, 0);
-      if (ix.data.length !== 1 || !account) return blocked(p, "MALFORMED_INSTRUCTION", "SyncNative is malformed");
+      if (ix.data.length !== 1 || !account || ix.accounts.length !== 1) {
+        return blocked(p, "MALFORMED_INSTRUCTION", "SyncNative is malformed");
+      }
       return { kind: "spl_sync_native", program: p, account };
     }
     case 6:

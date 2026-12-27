@@ -17,7 +17,7 @@ export function transactionDigest(tx: Uint8Array | string): string {
 }
 import type { ResolvedAccount } from "./alt.js";
 import { LookupError, parseLookupTableAccount, type LookupTableResolver, type LookupTableState } from "./alt.js";
-import { SOL, TOKEN_2022_PROGRAM, TOKEN_PROGRAM } from "./programs.js";
+import { SOL, TOKEN_2022_PROGRAM, TOKEN_PROGRAM, U64_MAX } from "./programs.js";
 
 export interface TokenBalanceDelta {
   account: string;
@@ -28,6 +28,14 @@ export interface TokenBalanceDelta {
   postOwner?: string;
   pre: string;
   post: string;
+  /** Optional CPI authority-hijack telemetry populated by collectSimulationEvidence when present/changed. */
+  delegate?: string | null;
+  postDelegate?: string | null;
+  delegatedAmount?: string;
+  postDelegatedAmount?: string;
+  closeAuthority?: string | null;
+  postCloseAuthority?: string | null;
+  closed?: boolean;
 }
 
 export const SIMULATION_TTL_MS = 30_000;
@@ -39,6 +47,8 @@ export interface SimulationEvidence {
   err: unknown;
   /** Agent wallet lamports before and after. */
   lamports?: { pre: string; post: string };
+  /** Agent wallet program owner before and after (detects CPI System::Assign hijacks). */
+  agentOwner?: { pre: string; post: string };
   tokenBalances: TokenBalanceDelta[];
   /** Every program ID that appeared in inner (CPI) instructions. */
   invokedPrograms: string[];
@@ -61,7 +71,14 @@ export type SimulationCode =
 const DECIMAL = /^(0|[1-9][0-9]*)$/;
 
 function big(v: unknown): bigint | undefined {
-  return typeof v === "string" && DECIMAL.test(v) ? BigInt(v) : undefined;
+  if (typeof v !== "string" || !DECIMAL.test(v)) return undefined;
+  const n = BigInt(v);
+  return n <= U64_MAX ? n : undefined;
+}
+
+export interface DecodedApproval {
+  delegate: string;
+  amount: bigint;
 }
 
 export interface SimulationCheckInput {
@@ -77,11 +94,14 @@ export interface SimulationCheckInput {
   solOverhead: bigint;
   /** When true (opaque program present), the observed outflow becomes the spend. */
   trustObserved: boolean;
+  /** Per-source-account decoded spl_approve bindings (sourceTokenAccount -> { delegate, amount }). */
+  decodedApprovals?: ReadonlyMap<string, DecodedApproval>;
 }
 
 export function checkSimulation(input: SimulationCheckInput): SimulationFinding {
   const { evidence: ev, agent } = input;
-  if (typeof ev !== "object" || ev === null || !Array.isArray(ev.tokenBalances) || !Array.isArray(ev.invokedPrograms)) {
+  if (typeof ev !== "object" || ev === null || Array.isArray(ev) ||
+      !Array.isArray(ev.tokenBalances) || !Array.isArray(ev.invokedPrograms)) {
     return { ok: false, code: "SIM_MALFORMED", detail: "simulation evidence is missing required fields" };
   }
   if (ev.transactionDigest !== transactionDigest(input.tx)) {
@@ -94,13 +114,38 @@ export function checkSimulation(input: SimulationCheckInput): SimulationFinding 
   if (ev.err !== null) return { ok: false, code: "SIM_FAILED", detail: `simulation failed: ${JSON.stringify(ev.err)}` };
 
   for (const p of ev.invokedPrograms) {
+    if (typeof p !== "string" || p.length === 0) {
+      return { ok: false, code: "SIM_MALFORMED", detail: "invokedPrograms must contain non-empty program ID strings" };
+    }
     if (!input.allowedPrograms.has(p)) {
       return { ok: false, code: "CPI_UNLISTED_PROGRAM", detail: `inner instruction invokes unlisted program ${p}` };
     }
   }
 
+  if (ev.agentOwner !== undefined) {
+    if (
+      typeof ev.agentOwner !== "object" || ev.agentOwner === null || Array.isArray(ev.agentOwner) ||
+      typeof ev.agentOwner.pre !== "string" || typeof ev.agentOwner.post !== "string"
+    ) {
+      return { ok: false, code: "SIM_MALFORMED", detail: "agentOwner must specify pre and post program IDs" };
+    }
+    if (ev.agentOwner.pre !== ev.agentOwner.post) {
+      return {
+        ok: false,
+        code: "SIM_AUTHORITY_CHANGE",
+        detail: `agent wallet owner changed from ${ev.agentOwner.pre} to ${ev.agentOwner.post}`,
+      };
+    }
+  }
+
   const observed = new Map<string, bigint>();
-  if (ev.lamports) {
+  if (input.trustObserved && ev.lamports === undefined) {
+    return { ok: false, code: "SIM_MALFORMED", detail: "opaque program simulation requires agent lamports snapshot" };
+  }
+  if (ev.lamports !== undefined) {
+    if (typeof ev.lamports !== "object" || ev.lamports === null || Array.isArray(ev.lamports)) {
+      return { ok: false, code: "SIM_MALFORMED", detail: "lamports must be an object with pre and post strings" };
+    }
     const pre = big(ev.lamports.pre);
     const post = big(ev.lamports.post);
     if (pre === undefined || post === undefined) {
@@ -111,18 +156,91 @@ export function checkSimulation(input: SimulationCheckInput): SimulationFinding 
     if (net > 0n) observed.set(SOL, net);
   }
 
+  const seenAccounts = new Set<string>();
   for (const b of ev.tokenBalances) {
+    if (typeof b !== "object" || b === null || Array.isArray(b) ||
+        typeof b.account !== "string" || typeof b.mint !== "string" || typeof b.owner !== "string") {
+      return { ok: false, code: "SIM_MALFORMED", detail: "tokenBalances entry is missing required string fields" };
+    }
+    if (seenAccounts.has(b.account)) {
+      return { ok: false, code: "SIM_MALFORMED", detail: `duplicate tokenBalances entry for ${b.account}` };
+    }
+    seenAccounts.add(b.account);
     const pre = big(b.pre);
     const post = big(b.post);
     if (pre === undefined || post === undefined) {
       return { ok: false, code: "SIM_MALFORMED", detail: `token balance for ${b.account} is not a decimal string` };
     }
     if (b.owner !== agent) continue;
+    if (b.closed === true) {
+      return {
+        ok: false,
+        code: "SIM_AUTHORITY_CHANGE",
+        detail: `agent token account ${b.account} was closed during simulation`,
+      };
+    }
     if (b.postOwner !== undefined && b.postOwner !== agent) {
       return {
         ok: false,
         code: "SIM_AUTHORITY_CHANGE",
         detail: `agent token account ${b.account} changes owner to ${b.postOwner}`,
+      };
+    }
+    const expectedApproval = input.decodedApprovals?.get(b.account);
+    const delegateChanged =
+      b.postDelegate !== undefined &&
+      b.postDelegate !== null &&
+      b.postDelegate !== b.delegate;
+    if (delegateChanged) {
+      if (!expectedApproval || expectedApproval.delegate !== b.postDelegate) {
+        return {
+          ok: false,
+          code: "SIM_AUTHORITY_CHANGE",
+          detail: `agent token account ${b.account} sets unauthorized delegate ${b.postDelegate}`,
+        };
+      }
+      if (b.postDelegatedAmount === undefined) {
+        return {
+          ok: false,
+          code: "SIM_MALFORMED",
+          detail: `agent token account ${b.account} changed delegate without postDelegatedAmount`,
+        };
+      }
+    }
+    if (b.postDelegatedAmount !== undefined) {
+      const postDel = big(b.postDelegatedAmount);
+      const preDel = b.delegatedAmount === undefined ? 0n : big(b.delegatedAmount);
+      if (postDel === undefined || preDel === undefined) {
+        return { ok: false, code: "SIM_MALFORMED", detail: `delegatedAmount for ${b.account} is not a decimal string` };
+      }
+      if (postDel === U64_MAX && (delegateChanged || postDel > preDel)) {
+        return {
+          ok: false,
+          code: "SIM_AUTHORITY_CHANGE",
+          detail: `agent token account ${b.account} sets unlimited delegated amount`,
+        };
+      }
+      if (delegateChanged || postDel > preDel) {
+        const activeDelegate = b.postDelegate ?? b.delegate;
+        if (
+          typeof activeDelegate !== "string" ||
+          !expectedApproval ||
+          expectedApproval.delegate !== activeDelegate ||
+          postDel > expectedApproval.amount
+        ) {
+          return {
+            ok: false,
+            code: "SIM_AUTHORITY_CHANGE",
+            detail: `agent token account ${b.account} delegated amount ${postDel} exceeds decoded approval`,
+          };
+        }
+      }
+    }
+    if (b.postCloseAuthority !== undefined && b.postCloseAuthority !== null && b.postCloseAuthority !== b.closeAuthority) {
+      return {
+        ok: false,
+        code: "SIM_AUTHORITY_CHANGE",
+        detail: `agent token account ${b.account} sets close authority to ${b.postCloseAuthority}`,
       };
     }
     if (post >= pre) continue;
@@ -148,6 +266,60 @@ export function checkSimulation(input: SimulationCheckInput): SimulationFinding 
 }
 
 // ---------------------------------------------------------------- RPC helpers
+
+function sanitizeRpcUrl(raw: string): string {
+  try {
+    const u = new URL(raw);
+    const hasExtra = (u.pathname !== "" && u.pathname !== "/") || u.search.length > 0 || u.hash.length > 0;
+    return `${u.protocol}//${u.host}${hasExtra ? "/[REDACTED]" : ""}`;
+  } catch {
+    return "[REDACTED_URL]";
+  }
+}
+
+function redactRpcError(error: unknown, urls: readonly string[]): Error {
+  let msg = error instanceof Error ? error.message : String(error);
+  for (const raw of urls) {
+    if (!raw || !URL.canParse(raw)) continue;
+    const safe = sanitizeRpcUrl(raw);
+    const u = new URL(raw);
+    msg = msg.split(raw).join(safe);
+    msg = msg.split(u.href).join(safe);
+    if (u.password) {
+      msg = msg.split(u.password).join("[REDACTED]");
+      try {
+        const dec = decodeURIComponent(u.password);
+        if (dec) msg = msg.split(dec).join("[REDACTED]");
+      } catch {
+        // ignore malformed percent-encoding
+      }
+    }
+    if (u.username) {
+      msg = msg.split(u.username).join("[REDACTED]");
+      try {
+        const dec = decodeURIComponent(u.username);
+        if (dec) msg = msg.split(dec).join("[REDACTED]");
+      } catch {
+        // ignore malformed percent-encoding
+      }
+    }
+    if (u.search) {
+      msg = msg.split(u.search).join("?[REDACTED]");
+      for (const [, val] of u.searchParams) {
+        if (val.length >= 4) msg = msg.split(val).join("[REDACTED]");
+      }
+    }
+    if (u.pathname && u.pathname !== "/") {
+      for (const seg of u.pathname.split("/").filter((s) => s.length >= 6)) {
+        msg = msg.split(seg).join("[REDACTED]");
+      }
+    }
+  }
+  msg = msg.replace(/https?:\/\/[^\s"'<>)\]]+/gi, (m) => sanitizeRpcUrl(m));
+  msg = msg.replace(/([?&](?:api[-_]?key|key|token|auth|secret|password|access_token)=)[^&\s"'<>)\]]+/gi, "$1[REDACTED]");
+  msg = msg.replace(/(Bearer\s+)\S+/gi, "$1[REDACTED]");
+  return new Error(msg);
+}
 
 export type FetchLike = (url: string, init: { signal: AbortSignal; method: string; headers: Record<string, string>; body: string }) => Promise<{
   ok: boolean;
@@ -203,7 +375,7 @@ export class SolanaRpc {
         clearTimeout(timer);
       }
     }
-    if (this.urls.length === 1) throw failure;
+    if (this.urls.length === 1) throw redactRpcError(failure, this.urls);
     throw new Error("RPC quorum unavailable");
   }
 
@@ -215,8 +387,10 @@ export class SolanaRpc {
       body: payload,
     });
     if (!res.ok) throw new Error(`RPC ${method} failed with HTTP ${res.status}`);
-    const body = (await res.json()) as { jsonrpc: string; id: number; result?: T; error?: { message?: string } };
-    if (body.jsonrpc !== "2.0" || body.id !== id) throw new Error("Invalid RPC response envelope");
+    const body = (await res.json()) as { jsonrpc?: unknown; id?: unknown; result?: T; error?: { message?: string } } | null;
+    if (!body || typeof body !== "object" || body.jsonrpc !== "2.0" || body.id !== id) {
+      throw new Error("Invalid RPC response envelope");
+    }
     if (body.error) throw new Error(`RPC ${method} error: ${body.error.message ?? "unknown"}`);
     if (body.result === undefined) throw new Error(`RPC ${method} returned no result`);
     return body.result;
@@ -229,13 +403,22 @@ interface RpcAccount {
   lamports: number;
 }
 
+function decodeRpcBase64(data: unknown, what: string): Buffer {
+  if (!Array.isArray(data) || data.length < 2 || typeof data[0] !== "string" || data[1] !== "base64") {
+    throw new Error(`Invalid ${what} encoding`);
+  }
+  const buf = Buffer.from(data[0], "base64");
+  if (buf.toString("base64") !== data[0]) throw new Error(`Non-canonical ${what} base64 encoding`);
+  return buf;
+}
+
 export function rpcMintResolver(rpc: SolanaRpc): MintResolver {
   return async mint => {
     const { value } = await rpc.call<{ value: RpcAccount | null }>("getAccountInfo",
       [mint, { encoding: "base64", commitment: "confirmed" }]);
-    if (!value || value.data[1] !== "base64") return undefined;
-    const data = Buffer.from(value.data[0], "base64");
-    if (data.toString("base64") !== value.data[0]) throw new Error("Invalid mint encoding");
+    if (!value) return undefined;
+    if (!Array.isArray(value.data) || value.data[1] !== "base64") return undefined;
+    const data = decodeRpcBase64(value.data, "mint");
     return { owner: value.owner, data };
   };
 }
@@ -252,7 +435,7 @@ export class RpcLookupResolver implements LookupTableResolver {
     if (res.value.owner !== "AddressLookupTab1e1111111111111111111111111") {
       throw new LookupError(`${tableAddress} is not owned by the lookup table program`);
     }
-    return parseLookupTableAccount(Buffer.from(res.value.data[0], "base64"));
+    return parseLookupTableAccount(decodeRpcBase64(res.value.data, "lookup table"));
   }
 }
 
@@ -260,16 +443,24 @@ interface ParsedTokenAccount {
   mint: string;
   owner: string;
   amount: bigint;
+  delegate: string | null;
+  delegatedAmount: bigint;
+  closeAuthority: string | null;
 }
 
 function parseTokenAccount(acc: RpcAccount | null): ParsedTokenAccount | undefined {
   if (!acc || (acc.owner !== TOKEN_PROGRAM && acc.owner !== TOKEN_2022_PROGRAM)) return undefined;
-  const data = Buffer.from(acc.data[0], "base64");
+  const data = decodeRpcBase64(acc.data, "token account");
   if (data.length < 165) return undefined;
+  const delegateOpt = data.readUInt32LE(72);
+  const closeOpt = data.readUInt32LE(129);
   return {
     mint: encodeBase58(data.subarray(0, 32)),
     owner: encodeBase58(data.subarray(32, 64)),
     amount: data.readBigUInt64LE(64),
+    delegate: delegateOpt === 1 ? encodeBase58(data.subarray(76, 108)) : null,
+    delegatedAmount: data.readBigUInt64LE(121),
+    closeAuthority: closeOpt === 1 ? encodeBase58(data.subarray(133, 165)) : null,
   };
 }
 
@@ -328,20 +519,41 @@ export async function collectSimulationEvidence(
     const before = parseTokenAccount(pre.value[i] ?? null);
     if (!before) continue;
     const after = parseTokenAccount(postAccounts[i] ?? null);
-    tokenBalances.push({
+    const delta: TokenBalanceDelta = {
       account: address,
       mint: before.mint,
       owner: before.owner,
-      // A closed account has no post state: treat it as fully drained.
       postOwner: after?.owner ?? before.owner,
       pre: before.amount.toString(),
       post: (after?.amount ?? 0n).toString(),
-    });
+    };
+    if (!after) {
+      delta.closed = true;
+    } else {
+      if (after.delegate !== before.delegate || after.delegatedAmount > before.delegatedAmount) {
+        delta.delegate = before.delegate;
+        delta.postDelegate = after.delegate;
+        delta.delegatedAmount = before.delegatedAmount.toString();
+        delta.postDelegatedAmount = after.delegatedAmount.toString();
+      }
+      if (after.closeAuthority !== before.closeAuthority) {
+        delta.closeAuthority = before.closeAuthority;
+        delta.postCloseAuthority = after.closeAuthority;
+      }
+    }
+    tokenBalances.push(delta);
   }
 
   const agentPre = pre.value[0];
   const agentPost = postAccounts[0];
   const evidence: SimulationEvidence = { ...binding, err: v.err, tokenBalances, invokedPrograms: [...invoked] };
+  if (
+    agentPre && agentPost &&
+    typeof agentPre.owner === "string" && typeof agentPost.owner === "string" &&
+    agentPre.owner !== agentPost.owner
+  ) {
+    evidence.agentOwner = { pre: agentPre.owner, post: agentPost.owner };
+  }
   const balance = (account: RpcAccount | null | undefined): string => {
     if (account === null) return "0";
     if (!account || !Number.isSafeInteger(account.lamports) || account.lamports < 0) {

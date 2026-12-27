@@ -200,7 +200,7 @@ What the adapter checks before any tool runs:
 
 - **Transport hardening (`GrokClient`):** HTTPS-only base URLs (no `http://`, no embedded credentials or query strings), per-attempt `AbortController` timeouts, jittered backoff on `5xx`/network faults, `429` cooldown honoring `Retry-After`, and full API key / `Authorization` header redaction in errors, `JSON.stringify`, and `util.inspect`.
 - **Fail-closed tool-call guard (`guardGrokToolCalls`):** strict RFC 8259 JSON parsing (blocks malformed JSON, non-object roots, duplicate or `\uXXXX`-escaped duplicate keys, `__proto__`/`constructor`/`prototype`, oversized payloads, and deep nesting), explicit tool and argument allowlists, base58 recipient allowlists, `BigInt` per-call / rolling-window / daily ceilings (including split-spend across calls in one turn), replay blocking on `idempotencyKey` and `tool_call.id`, secret-exfiltration blocking, and canonical SHA-256 receipts appended to `AuditLog`.
-- **Sub-millisecond overhead:** `guardGrokToolCalls` is synchronous and local (no network round-trip). Running 1,000 dry-run evaluations in the offline demo below measures roughly `0.04 ms` p50 (`< 0.3 ms` p99) on Apple Silicon Node 24.
+- **Sub-millisecond median overhead:** `guardGrokToolCalls` is synchronous and local (no network round-trip). Running 1,000 dry-run evaluations in the offline demo below measures roughly `0.05 ms` p50 (`< 5 ms` p99) on Apple Silicon Node 24.
 
 Reproducible offline verification (no `XAI_API_KEY` or network required):
 
@@ -235,7 +235,7 @@ The SDK exports `intentSigningBytes()` and `verifySignedIntent()`. It has no sig
 
 ## Tests
 
-Run `npm test` to discover only the project's `test/` directory. The nine suites contain 230 core tests and 23 Grok adapter tests. The core count includes separately reported cases from two previously grouped corpora. The fixtures use the reference `@solana/web3.js` and `@solana/spl-token` encoders (dev dependencies only). Adversarial fixtures include:
+Run `npm test` to discover only the project's `test/` directory. The eleven suites contain 294 core and red-team security tests and 23 Grok adapter tests (317 total), including Token-2022 mint TLV guards, simulation-to-wire binding, CPI delegate/authority escalation defenses, pre-auth RPC gating, RPC credential redaction, and RPC failover/quorum checks. The core count includes separately reported cases from two previously grouped corpora. The fixtures use the reference `@solana/web3.js` and `@solana/spl-token` encoders (dev dependencies only). Adversarial fixtures include:
 
 - SOL drain over cap, and the same drain split into 12 small transfers
 - `SetAuthority` hijack smuggled after a legitimate transfer (Token and Token-2022)
@@ -250,7 +250,8 @@ Run `npm test` to discover only the project's `test/` directory. The nine suites
 - `u64::MAX` transfers, a sum past 2^64, and a cap that a `Number` would round past (2^53 + 1)
 - Durable nonce, `System::Assign`, priority-fee burn, duplicate compute budget
 - Unresolvable, short, and duplicate-loading lookup tables
-- Hidden simulation outflow, CPI to an unlisted program, owner change
+- Hidden simulation outflow, CPI to an unlisted program, owner/close-authority change, and CPI delegate escalation (amount escalation to `u64::MAX` or cross-account delegate hijack)
+- Repeated non-agent `CreateIdempotent` ATA SOL-drain intent-binding bypasses under opaque programs, pre-auth RPC call amplification on revoked/replayed/throttled/non-agent transactions, and single-endpoint RPC error URL/credential redaction
 - 2,000 mutated byte strings through the decoder
 - 20 parallel requests racing the hourly cap (exactly 5 approved)
 - xAI Grok tool-call attacks: duplicate and unicode-escaped JSON keys, prototype keys, prompt-injected spend/recipient overrides, split-spend batches, idempotency/`tool_call.id` replays, secret exfiltration, non-HTTPS endpoints, `429` cooldown enforcement, and error redaction

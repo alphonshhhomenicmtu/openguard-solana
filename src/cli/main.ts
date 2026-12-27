@@ -59,9 +59,10 @@ function build(values: Record<string, string | boolean | undefined>): Firewall {
 }
 
 export async function main(argv: string[]): Promise<number> {
-  const { values, positionals } = parseArgs({
+  const { values, positionals, tokens } = parseArgs({
     args: argv,
     allowPositionals: true,
+    tokens: true,
     options: {
       policy: { type: "string" },
       tx: { type: "string" },
@@ -75,7 +76,13 @@ export async function main(argv: string[]): Promise<number> {
       help: { type: "boolean", short: "h" },
     },
   });
-  const [cmd, sub, id] = positionals;
+  const seenOpts = new Set<string>();
+  for (const t of tokens) {
+    if (t.kind !== "option") continue;
+    if (seenOpts.has(t.name)) throw new Error(`duplicate option --${t.name}`);
+    seenOpts.add(t.name);
+  }
+  const [cmd, sub, id, extra] = positionals;
   if (values.help || !cmd) {
     console.log(USAGE);
     return values.help ? 0 : 2;
@@ -83,6 +90,7 @@ export async function main(argv: string[]): Promise<number> {
 
   switch (cmd) {
     case "decode": {
+      if (sub !== undefined) throw new Error(`unexpected argument "${sub}"`);
       if (!values.tx) throw new Error("--tx is required");
       const tx = parseTransactionInput(readValue(values.tx));
       const accounts = await resolveAccounts(tx.message, undefined).catch(() => undefined);
@@ -97,6 +105,7 @@ export async function main(argv: string[]): Promise<number> {
       return 0;
     }
     case "check": {
+      if (sub !== undefined) throw new Error(`unexpected argument "${sub}"`);
       if (!values.tx || !values.session) throw new Error("--tx and --session are required");
       const fw = build(values);
       const req: Parameters<Firewall["evaluate"]>[0] = {
@@ -115,10 +124,11 @@ export async function main(argv: string[]): Promise<number> {
       const fw = build(values);
       const approver = values.approver ?? process.env.USER ?? "operator";
       if (sub === "list") {
+        if (id !== undefined) throw new Error(`unexpected argument "${id}"`);
         console.log(json(fw.state.listHolds(Date.now()).map(({ txBase64: _tx, ...rest }) => rest)));
         return 0;
       }
-      if ((sub === "approve" || sub === "reject") && id) {
+      if ((sub === "approve" || sub === "reject") && id && extra === undefined) {
         const d = sub === "approve" ? fw.approveHold(id, approver) : fw.rejectHold(id, approver);
         console.log(json(d));
         return d.verdict === "AutoApprove" || d.reasons[0]?.code === "HUMAN_REJECTED" ? 0 : 1;
@@ -126,13 +136,24 @@ export async function main(argv: string[]): Promise<number> {
       throw new Error("usage: hold list | hold approve <id> | hold reject <id>");
     }
     case "audit": {
-      if (sub !== "verify" || !values.state) throw new Error("usage: audit verify --state <dir>");
+      if (sub !== "verify" || !values.state || id !== undefined) throw new Error("usage: audit verify --state <dir>");
       const lines = readFileSync(join(values.state, "audit.jsonl"), "utf8").split("\n").filter(l => l.trim());
-      const result = verifyChain(lines.map((l) => JSON.parse(l) as AuditEntry));
+      const entries: AuditEntry[] = [];
+      for (const [i, l] of lines.entries()) {
+        try {
+          entries.push(JSON.parse(l) as AuditEntry);
+        } catch {
+          const result = { ok: false, brokenAt: i, reason: "corrupt JSON line in audit log" };
+          console.log(json(result));
+          return 1;
+        }
+      }
+      const result = verifyChain(entries);
       console.log(json(result));
       return result.ok ? 0 : 1;
     }
     case "mcp": {
+      if (sub !== undefined) throw new Error(`unexpected argument "${sub}"`);
       const fw = build(values);
       console.error("openguard-solana MCP server ready on stdio");
       await new OpenGuardMcpServer(fw).serve();

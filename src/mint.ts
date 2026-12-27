@@ -16,7 +16,10 @@ const layouts = new Map<number, [string, number]>([
 
 /** Return every active or unsupported risk. Invalid mint layouts throw. */
 export function inspectToken2022Mint(account: MintAccount): string[] {
-  const b = Buffer.from(account.data);
+  if (!account || typeof account !== "object" || !(account.data instanceof Uint8Array)) {
+    throw new Error("Invalid mint account");
+  }
+  const b = Buffer.from(account.data.buffer, account.data.byteOffset, account.data.byteLength);
   if (account.owner !== TOKEN_2022_PROGRAM || b.length < 82 || b[45] !== 1 ||
       b.readUInt32LE(0) > 1 || b.readUInt32LE(46) > 1) throw new Error("Invalid mint header");
   if (b.length === 82) return [];

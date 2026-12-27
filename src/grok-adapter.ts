@@ -1605,9 +1605,10 @@ export function guardGrokToolCalls(
 
     // 5. Rule-specific argument, idempotency, recipient, and spend checks.
     if (rule && parsedArgs) {
+      const hasArg = (k: string) => Object.prototype.hasOwnProperty.call(parsedArgs, k);
       if (rule.requiredArgs) {
         for (const reqKey of rule.requiredArgs) {
-          if (!(reqKey in parsedArgs) || parsedArgs[reqKey] === undefined || parsedArgs[reqKey] === null) {
+          if (!hasArg(reqKey) || parsedArgs[reqKey] === undefined || parsedArgs[reqKey] === null) {
             deny.push({ code: "MISSING_ARGUMENT", detail: `missing required argument "${reqKey}"` });
           }
         }
@@ -1625,7 +1626,7 @@ export function guardGrokToolCalls(
       // Idempotency key validation and replay protection.
       const idemField = rule.idempotencyKeyField ?? policy.idempotencyKeyField;
       const requireIdem = rule.requireIdempotencyKey ?? policy.requireIdempotencyKey;
-      const rawIdem = parsedArgs[idemField];
+      const rawIdem = hasArg(idemField) ? parsedArgs[idemField] : undefined;
       if (rawIdem !== undefined) {
         if (typeof rawIdem !== "string" || rawIdem.trim().length === 0) {
           deny.push({ code: "INVALID_IDEMPOTENCY_KEY", detail: `${idemField} must be a non-empty string` });
@@ -1654,7 +1655,7 @@ export function guardGrokToolCalls(
 
         // Recipient allowlist enforcement.
         if (sc.recipientField) {
-          const rawRecip = parsedArgs[sc.recipientField];
+          const rawRecip = hasArg(sc.recipientField) ? parsedArgs[sc.recipientField] : undefined;
           if (typeof rawRecip !== "string" || rawRecip.trim().length === 0) {
             deny.push({
               code: "INVALID_RECIPIENT",
@@ -1681,7 +1682,7 @@ export function guardGrokToolCalls(
         // Asset resolution.
         let asset: string | undefined = sc.asset;
         if (sc.assetField) {
-          const rawAsset = parsedArgs[sc.assetField];
+          const rawAsset = hasArg(sc.assetField) ? parsedArgs[sc.assetField] : undefined;
           if (rawAsset === undefined && sc.defaultAsset !== undefined) {
             asset = sc.defaultAsset;
           } else if (typeof rawAsset === "string" && rawAsset.trim().length > 0) {
@@ -1692,7 +1693,8 @@ export function guardGrokToolCalls(
         }
 
         // Amount parsing (BigInt only — rejects floats, negatives, scientific notation, > u64).
-        const parsedAmt = parseCallAmount(parsedArgs[sc.amountField], sc.allowSafeIntegerAmount === true);
+        const rawAmount = hasArg(sc.amountField) ? parsedArgs[sc.amountField] : undefined;
+        const parsedAmt = parseCallAmount(rawAmount, sc.allowSafeIntegerAmount === true);
         if (parsedAmt === undefined) {
           deny.push({
             code: "INVALID_AMOUNT",

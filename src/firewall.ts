@@ -18,7 +18,7 @@ import { associatedTokenAddress } from "./pda.js";
 import { CORE_PROGRAMS, SOL, U64_MAX, TOKEN_2022_PROGRAM } from "./programs.js";
 import { inspectToken2022Mint, type MintResolver } from "./mint.js";
 import type { Policy } from "./policy.js";
-import { checkSimulation, SIMULATION_TTL_MS, type SimulationEvidence } from "./simulation.js";
+import { checkSimulation, SIMULATION_TTL_MS, type DecodedApproval, type SimulationEvidence } from "./simulation.js";
 import { FirewallState, type HoldItem, type SpendEntry } from "./state.js";
 import { decodeTransaction, parseTransactionInput, PACKET_DATA_SIZE, WireError, type DecodedTransaction } from "./wire.js";
 
@@ -80,6 +80,8 @@ interface Outflow {
   instruction: number;
   /** For ata_rent: the mint of the ATA being created. */
   ataMint?: string;
+  /** For ata_rent: true when every creation of this ATA in the tx used CreateIdempotent. */
+  idempotent?: boolean;
 }
 
 interface Analysis {
@@ -90,6 +92,7 @@ interface Analysis {
   spend: Map<string, bigint>;
   opaque: string[];
   solOverhead: bigint;
+  decodedApprovals: Map<string, DecodedApproval>;
 }
 
 export class Firewall {
@@ -109,6 +112,10 @@ export class Firewall {
     this.mintResolver = opts.mintResolver;
     this.clock = opts.clock ?? Date.now;
     this.allowedPrograms = new Set([...CORE_PROGRAMS.keys(), ...opts.policy.extraPrograms.keys()]);
+  }
+
+  now(): number {
+    return this.clock();
   }
 
   async evaluate(req: EvaluateRequest): Promise<Decision> {
@@ -144,7 +151,35 @@ export class Firewall {
     const txHash = createHash("sha256").update(tx.message.bytes).digest("hex");
     const ctx = { txHash };
 
-    // 2. Resolve lookup tables. An unresolved key could be the real recipient.
+    // 2. Local pre-auth & DoS checks BEFORE any outbound RPC (ALT or Token-2022 mint reads).
+    //    Revoked, replayed, throttled, or non-agent-signed transactions must never trigger RPC.
+    const attemptKey = `${sessionId}:${req.idempotencyKey ?? txHash}`;
+    if (!dryRun) {
+      const attempts = this.state.noteAttempt(attemptKey, now, p.replayWindowMs);
+      if (attempts > p.maxAttemptsPerWindow) {
+        return this.finish(now, dryRun, sessionId, "Reject", [
+          { code: "RETRY_STORM", detail: `${attempts} attempts in ${p.replayWindowMs} ms (limit ${p.maxAttemptsPerWindow})` },
+        ], {}, ctx);
+      }
+    }
+    if (this.state.isConsumed(txHash) || (req.idempotencyKey && this.state.isConsumed(`idem:${sessionId}:${req.idempotencyKey}`))) {
+      return this.finish(now, dryRun, sessionId, "Reject", [
+        { code: "REPLAY", detail: "this transaction or idempotency key was already approved or held" },
+      ], {}, ctx);
+    }
+    const revokedPre = this.state.revokedReason(sessionId);
+    if (revokedPre !== undefined) {
+      return this.finish(now, dryRun, sessionId, "Reject", [{ code: "SESSION_REVOKED", detail: revokedPre }], {}, ctx);
+    }
+    // On Solana (legacy and v0), all required signers are static account keys [0..numRequiredSignatures).
+    const staticSigners = tx.message.staticAccountKeys.slice(0, tx.message.header.numRequiredSignatures);
+    if (!staticSigners.includes(p.agentWallet)) {
+      return this.finish(now, dryRun, sessionId, "Reject", [
+        { code: "AGENT_NOT_SIGNER", detail: "the policy's agentWallet is not a signer of this transaction" },
+      ], {}, ctx);
+    }
+
+    // 3. Resolve lookup tables. An unresolved key could be the real recipient.
     let accounts: ResolvedAccount[];
     try {
       accounts = await resolveAccounts(tx.message, this.resolver);
@@ -153,6 +188,7 @@ export class Firewall {
       return this.finish(now, dryRun, sessionId, "Reject", [{ code: "ALT_UNRESOLVED", detail }], {}, ctx);
     }
 
+    // 4. Analyze instructions and inspect any referenced Token-2022 mints.
     const claimed = (req.intent as { intent?: { recipient?: unknown } } | undefined)?.intent?.recipient;
     const a = this.analyze(tx, accounts, typeof claimed === "string" && isPubkey(claimed) ? [claimed] : []);
     for (const mint of a.mints) {
@@ -169,34 +205,15 @@ export class Firewall {
     // ---- From here on everything is synchronous, so check-then-commit is atomic.
     now = this.clock();
 
-    // 3. Retry storms and replays.
-    const attemptKey = `${sessionId}:${req.idempotencyKey ?? txHash}`;
-    if (!dryRun) {
-      const attempts = this.state.noteAttempt(attemptKey, now, p.replayWindowMs);
-      if (attempts > p.maxAttemptsPerWindow) {
-        return this.finish(now, dryRun, sessionId, "Reject", [
-          { code: "RETRY_STORM", detail: `${attempts} attempts in ${p.replayWindowMs} ms (limit ${p.maxAttemptsPerWindow})` },
-        ], {}, ctx);
-      }
-    }
+    // 5. Re-verify replay and revocation atomically after async RPC resolution to prevent TOCTOU races.
     if (this.state.isConsumed(txHash) || (req.idempotencyKey && this.state.isConsumed(`idem:${sessionId}:${req.idempotencyKey}`))) {
       return this.finish(now, dryRun, sessionId, "Reject", [
         { code: "REPLAY", detail: "this transaction or idempotency key was already approved or held" },
       ], {}, ctx);
     }
-
-    // 4. Session state.
     const revoked = this.state.revokedReason(sessionId);
     if (revoked !== undefined) {
       return this.finish(now, dryRun, sessionId, "Reject", [{ code: "SESSION_REVOKED", detail: revoked }], {}, ctx);
-    }
-
-    // 5. The agent must actually be a required signer, otherwise there is nothing to guard.
-    const signerIndex = accounts.findIndex((a) => a.address === p.agentWallet);
-    if (signerIndex < 0 || !accounts[signerIndex]!.signer) {
-      return this.finish(now, dryRun, sessionId, "Reject", [
-        { code: "AGENT_NOT_SIGNER", detail: "the policy's agentWallet is not a signer of this transaction" },
-      ], {}, ctx);
     }
 
     // 7. Simulation evidence, when supplied, can only make the verdict stricter.
@@ -218,6 +235,7 @@ export class Firewall {
         decoded: a.spend,
         solOverhead: a.solOverhead,
         trustObserved: a.opaque.length > 0,
+        decodedApprovals: a.decodedApprovals,
       });
       if (!finding.ok) {
         a.reject.push({ code: finding.code, detail: finding.detail });
@@ -349,7 +367,16 @@ export class Firewall {
   private analyze(tx: DecodedTransaction, accounts: ResolvedAccount[], knownWallets: string[]): Analysis {
     const p = this.policy;
     const agent = p.agentWallet;
-    const out: Analysis = { mints: new Set(), reject: [], hold: [], outflows: [], spend: new Map(), opaque: [], solOverhead: 0n };
+    const out: Analysis = {
+      mints: new Set(),
+      reject: [],
+      hold: [],
+      outflows: [],
+      spend: new Map(),
+      opaque: [],
+      solOverhead: 0n,
+      decodedApprovals: new Map(),
+    };
     const add = (asset: string, amount: bigint) => out.spend.set(asset, (out.spend.get(asset) ?? 0n) + amount);
 
     // Pass 1: decode everything.
@@ -367,7 +394,12 @@ export class Firewall {
           action = { kind: "blocked", program: programId, code: "MALFORMED_INSTRUCTION", detail: "unknown program" };
         }
       }
-      if (action.kind === "ata_create") ataOwners.set(action.ata, action.owner);
+      if (
+        action.kind === "ata_create" &&
+        associatedTokenAddress(action.owner, action.mint, action.tokenProgram) === action.ata
+      ) {
+        ataOwners.set(`${action.ata}:${action.mint}:${action.tokenProgram}`, action.owner);
+      }
       actions.push(action);
     }
 
@@ -380,7 +412,7 @@ export class Firewall {
       agent,
     ];
     const ownerOf = (tokenAccount: string, mint: string, program: string): string | undefined => {
-      const viaCreate = ataOwners.get(tokenAccount);
+      const viaCreate = ataOwners.get(`${tokenAccount}:${mint}:${program}`);
       if (viaCreate !== undefined) return viaCreate;
       return candidates().find((w) => associatedTokenAddress(w, mint, program) === tokenAccount);
     };
@@ -390,7 +422,12 @@ export class Firewall {
     // Pass 2: interpret.
     let cuLimit: bigint | undefined;
     let cuPrice: bigint | undefined;
+    let heapFrameSeen = false;
     let nonBudget = 0n;
+    // Track agent-owned and non-agent ATA creations deduplicated by ATA address:
+    // repeated CreateIdempotent calls on the same ATA can pay rent at most once (and 0 if already initialized).
+    const agentOwnAtas = new Map<string, boolean>();
+    const nonAgentAtas = new Map<string, { owner: string; mint: string; instruction: number; allIdempotent: boolean }>();
     for (const [i, act] of actions.entries()) {
       const reject = (code: string, detail: string) => out.reject.push({ code, detail, instruction: i });
       switch (act.kind) {
@@ -415,6 +452,14 @@ export class Firewall {
           nonBudget++;
           if (act.from !== agent) {
             reject("FOREIGN_SOURCE", `CreateAccount funder ${act.from} is not the agent wallet`);
+            break;
+          }
+          if (act.newAccount === agent) {
+            reject("ASSIGN_OWNER", "CreateAccount cannot target the agent wallet");
+            break;
+          }
+          if (!this.allowedPrograms.has(act.owner)) {
+            reject("ASSIGN_OWNER", `CreateAccount owner program ${act.owner} is not on the allowlist`);
             break;
           }
           add(SOL, act.lamports);
@@ -468,6 +513,10 @@ export class Firewall {
             reject("UNRESOLVED_MINT", "approval for an unknown or uncapped mint");
             break;
           }
+          if (associatedTokenAddress(agent, mint!, act.program) !== act.source) {
+            reject("FOREIGN_SOURCE", `approval source ${act.source} is not the agent's associated token account`);
+            break;
+          }
           if (act.amount > caps.perTx) {
             reject("APPROVE", `approval of ${act.amount} exceeds per-tx cap ${caps.perTx}`);
             break;
@@ -476,6 +525,8 @@ export class Firewall {
           // so several approvals sum toward perTx/hourly/daily, reserve headroom while
           // held, are recorded on human approval, and are visible to intent binding.
           if (act.program === TOKEN_2022_PROGRAM) out.mints.add(mint!);
+          // Bind simulation delegate verification to this exact (sourceTokenAccount, delegate, amount).
+          out.decodedApprovals.set(act.source, { delegate: act.delegate, amount: act.amount });
           add(mint!, act.amount);
           out.outflows.push({ kind: "approve", asset: mint!, amount: act.amount, recipient: act.delegate, recipientResolved: true, instruction: i });
           out.hold.push({ code: "HOLD_APPROVE", detail: `delegate ${act.delegate} for ${act.amount} needs a human`, instruction: i });
@@ -491,24 +542,30 @@ export class Firewall {
           if (act.payer !== agent) break;
           if (act.owner === agent) {
             // The agent's own ATA: rent stays with the agent and can be reclaimed by it.
-            out.solOverhead += ATA_RENT_ALLOWANCE;
+            // Deduplicate by ATA address so repeated CreateIdempotent calls cannot inflate solOverhead.
+            const prevIdempotent = agentOwnAtas.get(act.ata);
+            agentOwnAtas.set(act.ata, prevIdempotent === undefined ? act.idempotent : prevIdempotent && act.idempotent);
             break;
           }
-          // Rent for someone else's ATA is SOL that leaves: the owner can close the
-          // account and keep the rent. Count it as spend and as an outflow to the owner,
-          // so it is subject to SOL caps, the recipient allowlist, and intent binding.
-          add(SOL, ATA_RENT_ALLOWANCE);
-          out.outflows.push({
-            kind: "ata_rent",
-            asset: SOL,
-            amount: ATA_RENT_ALLOWANCE,
-            recipient: act.owner,
-            recipientResolved: true,
-            instruction: i,
-            ataMint: act.mint,
-          });
+          // Rent for someone else's ATA is SOL that leaves: deduplicate by ATA address so repeated
+          // CreateIdempotent calls cannot multiply decoded SOL spend or intent rentCovered allowance.
+          {
+            const prev = nonAgentAtas.get(act.ata);
+            if (prev === undefined) {
+              nonAgentAtas.set(act.ata, { owner: act.owner, mint: act.mint, instruction: i, allIdempotent: act.idempotent });
+            } else {
+              prev.allIdempotent = prev.allIdempotent && act.idempotent;
+            }
+          }
           break;
         case "spl_revoke":
+          nonBudget++;
+          if (act.owner !== agent) {
+            reject("FOREIGN_SOURCE", `revoke owner ${act.owner} is not the agent wallet`);
+          } else {
+            out.decodedApprovals.delete(act.source);
+          }
+          break;
         case "spl_sync_native":
         case "memo":
           nonBudget++;
@@ -522,8 +579,40 @@ export class Firewall {
           cuPrice = act.microLamports;
           break;
         case "heap_frame":
+          if (heapFrameSeen) reject("DUPLICATE_COMPUTE_BUDGET", "RequestHeapFrame appears twice");
+          if (act.bytes < 32_768 || act.bytes > 262_144 || act.bytes % 1024 !== 0) {
+            reject("COMPUTE_BUDGET_NOT_ALLOWED", `RequestHeapFrame bytes ${act.bytes} out of valid range`);
+          }
+          heapFrameSeen = true;
           break;
       }
+    }
+
+    // Grant rent allowance for each unique agent-owned ATA, EXCEPT idempotent creations paired
+    // with an opaque program (a no-op CreateIdempotent on an existing ATA would otherwise hide
+    // up to 2.1M lamports of real SOL outflow from the opaque program in simulation).
+    for (const allIdempotent of agentOwnAtas.values()) {
+      if (out.opaque.length === 0 || !allIdempotent) {
+        out.solOverhead += ATA_RENT_ALLOWANCE;
+      }
+    }
+
+    // Record deduplicated non-agent ATA rent outflows. Under opaque programs, do not inflate
+    // decoded SOL spend for idempotent creations (simulation's observed SOL outflow governs instead).
+    for (const entry of nonAgentAtas.values()) {
+      if (out.opaque.length === 0 || !entry.allIdempotent) {
+        add(SOL, ATA_RENT_ALLOWANCE);
+      }
+      out.outflows.push({
+        kind: "ata_rent",
+        asset: SOL,
+        amount: ATA_RENT_ALLOWANCE,
+        recipient: entry.owner,
+        recipientResolved: true,
+        instruction: entry.instruction,
+        ataMint: entry.mint,
+        idempotent: entry.allIdempotent,
+      });
     }
 
     const requested = cuLimit ?? nonBudget * DEFAULT_UNITS_PER_IX;
@@ -535,7 +624,10 @@ export class Firewall {
         detail: `priority fee ${priorityFee} lamports exceeds ${p.maxPriorityFeeLamports}`,
       });
     }
-    out.solOverhead += priorityFee + BASE_FEE_PER_SIGNATURE * BigInt(tx.message.header.numRequiredSignatures);
+    // Only credit transaction fees to agent's solOverhead when the agent is actually the fee payer (account 0).
+    if (accounts[0]?.address === agent) {
+      out.solOverhead += priorityFee + BASE_FEE_PER_SIGNATURE * BigInt(tx.message.header.numRequiredSignatures);
+    }
     return out;
   }
 
@@ -545,12 +637,18 @@ export class Firewall {
     // Paying rent for the intent recipient's ATA of the intent asset is part of
     // delivering that intent. It still counts against SOL caps (step 10).
     const rentCovered = new Map<string, bigint>();
+    const flagged = new Set<string>();
     for (const o of a.outflows) {
       if (o.kind === "ata_rent" && o.asset !== intent.asset && o.recipient === intent.recipient && o.ataMint === intent.asset) {
-        rentCovered.set(o.asset, (rentCovered.get(o.asset) ?? 0n) + o.amount);
+        // Under an opaque program, a CreateIdempotent ATA on an existing account costs 0 lamports
+        // and must NOT grant a rent credit that hides opaque SOL theft from intent binding.
+        if (a.opaque.length === 0 || !o.idempotent) {
+          rentCovered.set(o.asset, (rentCovered.get(o.asset) ?? 0n) + o.amount);
+        }
         continue;
       }
       if (o.asset !== intent.asset) {
+        flagged.add(o.asset);
         reasons.push({ code: "INTENT_BINDING", detail: `outflow of ${o.asset} is not covered by the intent (asset ${intent.asset})`, instruction: o.instruction });
         continue;
       }
@@ -559,7 +657,6 @@ export class Firewall {
       }
       total += o.amount;
     }
-    const flagged = new Set(a.outflows.filter((o) => o.asset !== intent.asset).map((o) => o.asset));
     for (const [asset, amount] of a.spend) {
       if (asset !== intent.asset && amount > (rentCovered.get(asset) ?? 0n) && !flagged.has(asset)) {
         reasons.push({ code: "INTENT_BINDING", detail: `observed outflow of ${asset} is not covered by the intent` });

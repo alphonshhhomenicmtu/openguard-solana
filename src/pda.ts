@@ -31,25 +31,28 @@ function inv(a: bigint): bigint {
   return pow(a, P - 2n);
 }
 
-/** True if the 32 bytes decode to a valid ed25519 point. */
+/** True if the 32 bytes decode to a canonical ed25519 point (matches Solana PublicKey.isOnCurve). */
 export function isOnCurve(bytes: Uint8Array): boolean {
-  if (bytes.length !== 32) return false;
+  if (!(bytes instanceof Uint8Array) || bytes.length !== 32) return false;
+  const sign = (bytes[31]! & 0x80) !== 0;
   let y = 0n;
   for (let i = 31; i >= 0; i--) y = (y << 8n) | BigInt(bytes[i]!);
   y &= (1n << 255n) - 1n; // drop the x sign bit
-  y = mod(y);
+  if (y >= P) return false; // non-canonical y does not decompress
   const y2 = (y * y) % P;
   const u = mod(y2 - 1n);
   const v = mod(D * y2 + 1n);
-  if (u === 0n) return true;
+  if (u === 0n) return !sign; // x = 0 with sign bit set is non-canonical
   // x^2 = u / v has a solution iff (u/v) is a quadratic residue (Euler's criterion).
   const x2 = (u * inv(v)) % P;
   return pow(x2, (P - 1n) / 2n) === 1n;
 }
 
 const PDA_MARKER = new TextEncoder().encode("ProgramDerivedAddress");
+const MAX_SEEDS = 16;
 
 export function createProgramAddress(seeds: Uint8Array[], programId: string): string | undefined {
+  if (seeds.length > MAX_SEEDS) throw new Error(`PDA exceeds maximum ${MAX_SEEDS} seeds`);
   const h = createHash("sha256");
   for (const s of seeds) {
     if (s.length > 32) throw new Error("PDA seed longer than 32 bytes");
@@ -69,6 +72,7 @@ export function findProgramAddress(seeds: Uint8Array[], programId: string): [str
   throw new Error("no viable PDA bump");
 }
 
+const MAX_ATA_CACHE = 4096;
 const ataCache = new Map<string, string>();
 
 /** Associated token account for (owner, token program, mint). */
@@ -80,6 +84,10 @@ export function associatedTokenAddress(owner: string, mint: string, tokenProgram
     [decodePubkey(owner), decodePubkey(tokenProgram), decodePubkey(mint)],
     ASSOCIATED_TOKEN_PROGRAM,
   );
+  if (ataCache.size >= MAX_ATA_CACHE) {
+    const oldest = ataCache.keys().next().value;
+    if (oldest !== undefined) ataCache.delete(oldest);
+  }
   ataCache.set(key, addr);
   return addr;
 }

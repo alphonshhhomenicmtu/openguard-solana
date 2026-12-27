@@ -111,6 +111,7 @@ function readIndexList(r: Reader, what: string): number[] {
 }
 
 export function decodeMessage(input: Uint8Array): DecodedMessage {
+  if (!(input instanceof Uint8Array)) throw new WireError("message must be a Uint8Array");
   const r = new Reader(input);
   const message = readMessage(r);
   if (r.remaining !== 0) throw new WireError(`${r.remaining} trailing bytes after message`);
@@ -207,6 +208,7 @@ function readMessage(r: Reader): DecodedMessage {
 }
 
 export function decodeTransaction(input: Uint8Array): DecodedTransaction {
+  if (!(input instanceof Uint8Array)) throw new WireError("transaction must be a Uint8Array");
   if (input.length === 0) throw new WireError("empty transaction");
   if (input.length > PACKET_DATA_SIZE) {
     throw new WireError(`transaction is ${input.length} bytes; limit is ${PACKET_DATA_SIZE}`);

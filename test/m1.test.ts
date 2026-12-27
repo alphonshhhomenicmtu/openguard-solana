@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ComputeBudgetProgram, SystemProgram, type TransactionInstruction } from "@solana/web3.js";
 import {
@@ -145,7 +146,7 @@ it("refuses sparse arrays in audit data", () => {
 });
 
 it("can extend a valid JSONL file without a final newline", () => {
-  const dir = mkdtempSync(".audit-test-");
+  const dir = mkdtempSync(join(tmpdir(), "openguard-audit-test-"));
   try {
     const file = join(dir, "events.jsonl");
     writeFileSync(file, JSON.stringify(new AuditLog().append({ type: "first" })));

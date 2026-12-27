@@ -28,12 +28,30 @@ export function hashEntry(e: Omit<AuditEntry, "hash">): string {
 
 export type ChainCheck = { ok: true; length: number; head: string } | { ok: false; brokenAt: number; reason: string };
 
+const ENTRY_KEYS = "event,hash,prevHash,seq,ts";
+
 export function verifyChain(entries: readonly AuditEntry[]): ChainCheck {
   let prev = GENESIS_HASH;
   for (const [i, e] of entries.entries()) {
-    if (e.seq !== i) return { ok: false, brokenAt: i, reason: `expected seq ${i}, found ${e.seq}` };
+    if (typeof e !== "object" || e === null || Array.isArray(e)) {
+      return { ok: false, brokenAt: i, reason: "entry is not an object" };
+    }
+    if (Object.keys(e).sort().join(",") !== ENTRY_KEYS) {
+      return { ok: false, brokenAt: i, reason: "entry has missing or unexpected fields" };
+    }
+    if (e.seq !== i) return { ok: false, brokenAt: i, reason: `expected seq ${i}, found ${String(e.seq)}` };
+    if (!Number.isSafeInteger(e.ts)) return { ok: false, brokenAt: i, reason: "entry ts must be a safe integer" };
     if (e.prevHash !== prev) return { ok: false, brokenAt: i, reason: "prevHash does not match previous entry" };
-    if (hashEntry(e) !== e.hash) return { ok: false, brokenAt: i, reason: "entry hash does not match contents" };
+    if (typeof e.hash !== "string" || typeof e.event !== "object" || e.event === null || Array.isArray(e.event)) {
+      return { ok: false, brokenAt: i, reason: "entry hash or event is malformed" };
+    }
+    let expected: string;
+    try {
+      expected = hashEntry(e);
+    } catch {
+      return { ok: false, brokenAt: i, reason: "entry event cannot be canonicalized" };
+    }
+    if (expected !== e.hash) return { ok: false, brokenAt: i, reason: "entry hash does not match contents" };
     prev = e.hash;
   }
   return { ok: true, length: entries.length, head: prev };
