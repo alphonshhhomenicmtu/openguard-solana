@@ -8,6 +8,21 @@ import { dirname } from "node:path";
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
+const DECIMAL_UINT = /^(0|[1-9][0-9]*)$/;
+const VALID_HOLD_STATUSES = new Set(["pending", "approved", "rejected", "expired"]);
+
+function assertSafeTimestamp(value: number, what: string): void {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new RangeError(`${what} must be a non-negative safe integer timestamp`);
+  }
+}
+
+function parseNonNegativeBigInt(value: unknown, what: string): bigint {
+  if (typeof value !== "string" || !DECIMAL_UINT.test(value)) {
+    throw new Error(`corrupt state snapshot: ${what} must be a base-10 non-negative integer string`);
+  }
+  return BigInt(value);
+}
 
 export interface SpendEntry {
   ts: number;
@@ -99,12 +114,61 @@ export class FirewallState {
     ) {
       throw new Error("corrupt state snapshot");
     }
-    this.spends = s.spends.map((e) => ({ ...e, amount: BigInt(e.amount) }));
-    this.consumedTx = new Map(Object.entries(s.consumedTx));
-    this.attempts = new Map(Object.entries(s.attempts));
-    this.nonces = new Map(Object.entries(s.nonces).map(([k, v]) => [k, BigInt(v)]));
-    this.holds = new Map(s.holds.map((h) => [h.id, h]));
-    this.revoked = new Map(Object.entries(s.revoked));
+    this.spends = s.spends.map((e, i) => {
+      if (
+        typeof e !== "object" || e === null || Array.isArray(e) ||
+        !Number.isSafeInteger(e.ts) || e.ts < 0 ||
+        typeof e.sessionId !== "string" || typeof e.asset !== "string" || typeof e.txHash !== "string"
+      ) {
+        throw new Error(`corrupt state snapshot: invalid spend entry at index ${i}`);
+      }
+      return { ...e, amount: parseNonNegativeBigInt(e.amount, `spends[${i}].amount`) };
+    });
+    const consumedEntries: [string, number][] = [];
+    for (const [k, v] of Object.entries(s.consumedTx)) {
+      if (!Number.isSafeInteger(v) || v < 0) {
+        throw new Error(`corrupt state snapshot: invalid consumedTx timestamp for ${k}`);
+      }
+      consumedEntries.push([k, v]);
+    }
+    this.consumedTx = new Map(consumedEntries);
+    const attemptEntries: [string, number[]][] = [];
+    for (const [k, list] of Object.entries(s.attempts)) {
+      if (!Array.isArray(list) || !list.every((t) => Number.isSafeInteger(t) && t >= 0)) {
+        throw new Error(`corrupt state snapshot: invalid attempts list for ${k}`);
+      }
+      attemptEntries.push([k, [...list]]);
+    }
+    this.attempts = new Map(attemptEntries);
+    this.nonces = new Map(
+      Object.entries(s.nonces).map(([k, v]) => [k, parseNonNegativeBigInt(v, `nonces[${k}]`)]),
+    );
+    this.holds = new Map(
+      s.holds.map((h, i) => {
+        if (
+          typeof h !== "object" || h === null || Array.isArray(h) ||
+          typeof h.id !== "string" || h.id.length === 0 ||
+          typeof h.sessionId !== "string" || typeof h.txHash !== "string" || typeof h.txBase64 !== "string" ||
+          !Number.isSafeInteger(h.createdAt) || h.createdAt < 0 ||
+          !Number.isSafeInteger(h.expiresAt) || h.expiresAt < 0 ||
+          !Array.isArray(h.reasons) || !h.reasons.every((r) => typeof r === "string") ||
+          !VALID_HOLD_STATUSES.has(h.status) ||
+          typeof h.spend !== "object" || h.spend === null || Array.isArray(h.spend)
+        ) {
+          throw new Error(`corrupt state snapshot: invalid hold entry at index ${i}`);
+        }
+        for (const [asset, amt] of Object.entries(h.spend)) {
+          parseNonNegativeBigInt(amt, `holds[${i}].spend.${asset}`);
+        }
+        return [h.id, h];
+      }),
+    );
+    this.revoked = new Map(
+      Object.entries(s.revoked).map(([k, v]) => {
+        if (typeof v !== "string") throw new Error(`corrupt state snapshot: invalid revoked reason for ${k}`);
+        return [k, v];
+      }),
+    );
   }
 
   persist(): void {
@@ -122,6 +186,7 @@ export class FirewallState {
 
   /** Rolling usage for one asset. Caps apply across all sessions of this agent. */
   usage(asset: string, now: number): WindowUsage {
+    assertSafeTimestamp(now, "now");
     let hourly = 0n;
     let daily = 0n;
     for (const e of this.spends) {
@@ -139,6 +204,7 @@ export class FirewallState {
   }
 
   prune(now: number): void {
+    assertSafeTimestamp(now, "now");
     this.spends = this.spends.filter((e) => now - e.ts < DAY);
     for (const [k, list] of this.attempts) {
       const kept = list.filter((t) => now - t < DAY);
@@ -159,6 +225,7 @@ export class FirewallState {
 
   /** Records an attempt and returns how many attempts fall inside the window (including this one). */
   noteAttempt(key: string, now: number, windowMs: number): number {
+    assertSafeTimestamp(now, "now");
     const list = (this.attempts.get(key) ?? []).filter((t) => now - t < windowMs);
     list.push(now);
     this.attempts.set(key, list);
@@ -198,6 +265,7 @@ export class FirewallState {
   }
 
   listHolds(now: number): HoldItem[] {
+    assertSafeTimestamp(now, "now");
     for (const h of this.holds.values()) {
       // Older signed holds lack a verifiable deadline. Require a fresh intent.
       const staleIntent = h.intentSigner !== undefined &&

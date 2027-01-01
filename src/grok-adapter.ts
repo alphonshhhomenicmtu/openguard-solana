@@ -1031,25 +1031,47 @@ export function parseGrokToolPolicy(json: unknown): GrokToolPolicy {
       if (typeof rawRule.spend.amountField !== "string" || rawRule.spend.amountField.length === 0) {
         throw new GrokPolicyError(`allowedTools.${name}.spend.amountField must be a non-empty string`);
       }
-      const hasAsset = typeof rawRule.spend.asset === "string" && rawRule.spend.asset.length > 0;
-      const hasAssetField = typeof rawRule.spend.assetField === "string" && rawRule.spend.assetField.length > 0;
+      if (rawRule.spend.asset !== undefined) {
+        if (typeof rawRule.spend.asset !== "string" || rawRule.spend.asset.trim().length === 0) {
+          throw new GrokPolicyError(`allowedTools.${name}.spend.asset must be a non-empty string`);
+        }
+      }
+      if (rawRule.spend.assetField !== undefined) {
+        if (typeof rawRule.spend.assetField !== "string" || rawRule.spend.assetField.trim().length === 0) {
+          throw new GrokPolicyError(`allowedTools.${name}.spend.assetField must be a non-empty string`);
+        }
+      }
+      const hasAsset = typeof rawRule.spend.asset === "string";
+      const hasAssetField = typeof rawRule.spend.assetField === "string";
       if (!hasAsset && !hasAssetField) {
         throw new GrokPolicyError(`allowedTools.${name}.spend requires either asset or assetField`);
       }
       const spend: GrokToolSpendConfig = { amountField: rawRule.spend.amountField };
       if (hasAsset) spend.asset = rawRule.spend.asset as string;
       if (hasAssetField) spend.assetField = rawRule.spend.assetField as string;
-      if (typeof rawRule.spend.defaultAsset === "string" && rawRule.spend.defaultAsset.length > 0) {
+      if (rawRule.spend.defaultAsset !== undefined) {
+        if (typeof rawRule.spend.defaultAsset !== "string" || rawRule.spend.defaultAsset.trim().length === 0) {
+          throw new GrokPolicyError(`allowedTools.${name}.spend.defaultAsset must be a non-empty string`);
+        }
         spend.defaultAsset = rawRule.spend.defaultAsset;
       }
-      if (typeof rawRule.spend.recipientField === "string" && rawRule.spend.recipientField.length > 0) {
+      if (rawRule.spend.recipientField !== undefined) {
+        if (typeof rawRule.spend.recipientField !== "string" || rawRule.spend.recipientField.trim().length === 0) {
+          throw new GrokPolicyError(`allowedTools.${name}.spend.recipientField must be a non-empty string`);
+        }
         spend.recipientField = rawRule.spend.recipientField;
       }
       if (rawRule.spend.requireBase58Recipient !== undefined) {
-        spend.requireBase58Recipient = rawRule.spend.requireBase58Recipient === true;
+        if (typeof rawRule.spend.requireBase58Recipient !== "boolean") {
+          throw new GrokPolicyError(`allowedTools.${name}.spend.requireBase58Recipient must be a boolean`);
+        }
+        spend.requireBase58Recipient = rawRule.spend.requireBase58Recipient;
       }
       if (rawRule.spend.allowSafeIntegerAmount !== undefined) {
-        spend.allowSafeIntegerAmount = rawRule.spend.allowSafeIntegerAmount === true;
+        if (typeof rawRule.spend.allowSafeIntegerAmount !== "boolean") {
+          throw new GrokPolicyError(`allowedTools.${name}.spend.allowSafeIntegerAmount must be a boolean`);
+        }
+        spend.allowSafeIntegerAmount = rawRule.spend.allowSafeIntegerAmount;
       }
       rule.spend = spend;
     }
@@ -1164,6 +1186,9 @@ export class GrokGuardState {
   private toolCallIds = new Map<string, number>();
 
   usage(asset: string, now: number, windowMs: number): { window: bigint; daily: bigint } {
+    if (!Number.isSafeInteger(now) || now < 0) {
+      throw new RangeError("now must be a non-negative safe integer timestamp");
+    }
     let window = 0n;
     let daily = 0n;
     for (const entry of this.spends) {
@@ -1197,6 +1222,9 @@ export class GrokGuardState {
   }
 
   prune(now: number, maxWindowMs: number = DAY_MS): void {
+    if (!Number.isSafeInteger(now) || now < 0) {
+      throw new RangeError("now must be a non-negative safe integer timestamp");
+    }
     const keepMs = Math.max(DAY_MS, maxWindowMs);
     this.spends = this.spends.filter((e) => now - e.ts < keepMs);
   }
